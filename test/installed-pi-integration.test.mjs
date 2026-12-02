@@ -172,6 +172,7 @@ async function localModel(home) {
     providers: { integration: { baseUrl: 'http://127.0.0.1:' + port + '/v1',
       api: 'openai-completions', apiKey: 'fixture', models: [{ id: 'pi-integration', reasoning: false }] } },
   }));
+  await writeFile(join(home, 'settings.json'), JSON.stringify({ compaction: { keepRecentTokens: 10 } }));
   return { port, close: () => { server.close(); server.closeAllConnections(); } };
 }
 
@@ -186,7 +187,7 @@ async function settled(pi) {
   assert.fail('Pi never settled. ' + JSON.stringify(state));
 }
 
-test('T4/T5: managed installed Pi resumes a real transcript and Project binding without enabling Bash RPC',
+test('T4/T5: managed installed Pi resumes and compacts its transcript without enabling Bash RPC',
   { skip: !pi || process.platform !== 'darwin' }, async t => {
     const { root, home, socket, projectId, service } = await fixture(t, 'integration-resume');
     const model = await localModel(home);
@@ -222,6 +223,9 @@ test('T4/T5: managed installed Pi resumes a real transcript and Project binding 
         assert.equal(data.sessionName, 'Integration resume');
         const history = await resumed.rpc({ type: 'get_messages' });
         assert.ok(JSON.stringify(history).includes('Propose an independent audit of the release notes.'));
+        const compacted = await resumed.rpc({ type: 'compact' });
+        assert.equal(compacted.success, true, JSON.stringify(compacted));
+        assert.ok(compacted.data.firstKeptEntryId);
         await resumed.rpc({ type: 'prompt', message: '/supervisor' });
         assert.ok(resumed.messages.some(row => row.type === 'extension_ui_request' &&
           typeof row.message === 'string' && row.message.includes('release-note-audit')));
