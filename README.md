@@ -1,10 +1,35 @@
 # Goal-driven Agent
 
-第一階段實作 Project Store、Pi／DSH adapter、legacy 匯入與 Supervisor 端送達對帳。以 Node.js 24 以上版本執行。
+Goal-driven Agent 以獨立的 Project Service 管理權威 Task Board、任務授權與送達對帳。Pi 透過既有 Pi Supervisor extension 接線，保留原生 Session 與 Resume。正式 MVP 驗收以 Pi 與 Pi Durable 為主，DSH adapter 與既有測試作為歷史成果保留。
+
+## 目前進度
+
+- 已用正式安裝版 Pi 建立自然語言任務提案，並在隔離環境驗證 Task Board 查詢、原生 Resume、compaction 與部分 Herdr-only 權限限制。
+- Plan Adherence 試行已透過既有 Pi Supervisor 與 Herdr 完成 Worker 的唯讀預檢、Supervisor `GO` 及 Worker 交付。試行結案須有獨立 Reviewer 的具名判定。
+- Core-managed PTY 的可靠派工由 `herdr-core` 負責。Core receiver 與 Project Broker 的真實端到端整合仍待完成，receiver 功能開發目前暫停。`test/` 中的 fixture receipt 只驗證程式契約。
+
+## Pi 隔離手測
+
+需要 macOS、Node.js 24 以上、已安裝的 Pi 與 `~/.pi/pi-supervisor`，以及本機 Magpie 模型設定。從同一 checkout 開啟兩個 Terminal。
+
+```sh
+# Terminal 1
+./bin/project-test serve my-project
+
+# Terminal 2
+./bin/project-test pi my-project
+```
+
+用自己的自然語言描述工作，請 Pi 將提案寫入 Project。`/supervisor` 或 `/project-status` 查閱任務板，`./bin/project-test status my-project` 讀取完整資料。以 `./bin/project-test pi my-project --resume` 恢復原生 Session。使用其他 Project 名稱可建立獨立的測試資料。此入口目前支援草稿；人工核准及送出需要先註冊可對帳的 receiver。真實 Herdr 的 Plan Adherence 試行使用既有 Herdr 內的 Pi Supervisor，進度記在操作者的 Implementation Plan。
+
+## 測試
 
 ```sh
 npm test
+PI_TEST_BINARY="$(command -v pi)" npm test
 ```
+
+第二條指令在 macOS 加入已安裝 Pi 的整合測試。使用真實模型的提案測試可透過 `PI_INTEGRATION_LIVE_MODEL=1` 啟用。
 
 ## 在本機建立 Project
 
@@ -58,4 +83,4 @@ DSH host 使用 `exportDsh({ ctx, caller, sourceRef })`，資料取自該 caller
 - `submit({ commandId, payloadDigest, expectedTarget, payload, signal })` 與 `lookup({ commandId, payloadDigest, expectedTarget, signal })` 回傳 `{ receipts }`。每筆收據保存 phase、command ID、payload digest、觀測目標、時間及帶 SHA-256 的 receiver 證據。
 - 選用 `observe({ commandId, marker, expectedTarget, signal })` 回傳 `{ target, text }`。相符的 worker 回報可供 Reviewer 查閱。結案需要獨立 Reviewer 提交 artifact 或未寫入證據。
 
-本版的 Pi／DSH 接線位於 adapter API。Herdr 正式 receiver 與 leon 常駐服務仍待整合與驗收。
+Project Service 使用同一份契約接線。正式 Core receiver 與常駐服務仍待整合與驗收。
