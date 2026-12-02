@@ -269,3 +269,83 @@ test('T2 proposal: installed Pi and the configured live model persist a natural-
       await service.close('SIGTERM');
     }
   });
+
+const dshInstallation = process.env.DSH_SUPERVISOR_TEST_INSTALLATION;
+
+test('T6: installed DSH Project mode uses the same independent service as installed Pi',
+  { skip: !dshInstallation || !pi }, async t => {
+    const { root, home, socket, projectId, service } = await fixture(t, 'cross-harness-service');
+    const dshRuntime = await import(pathToFileURL(join(dshInstallation, 'teams', 'runtime-api.mjs')).href);
+    const { loadPublic, runtimeRequire } = dshRuntime;
+    assert.equal(JSON.parse(await readFile(
+      runtimeRequire.resolve('@deepseek-ai/dsh/package.json'), 'utf8')).version, '0.2.2-rc.2');
+    const { Context } = await loadPublic('@deepseek-ai/cordis');
+    const { SessionId } = await loadPublic('@deepseek-ai/dsh-session');
+    const { ToolCallId } = await loadPublic('@deepseek-ai/dsh-llm');
+    const context = new Context();
+    const signal = new AbortController().signal;
+    let handle;
+    try {
+      const modules = [
+        'dsh-session-projection', 'dsh-session', 'dsh-llm', 'dsh-agent', 'dsh-system-prompt',
+        'dsh-tools', 'dsh-fs-local', 'dsh-working-directory', 'dsh-session-persistence-jsonl', 'dsh-subagent',
+        'dsh-agent-team', 'dsh-tool-executor-native', 'dsh-agent-loop',
+      ];
+      const configs = {
+        'dsh-fs-local': { cwd: root },
+        'dsh-working-directory': { defaultDirectory: root },
+        'dsh-session-persistence-jsonl': { root: join(root, 'dsh-sessions'), compression: 'none' },
+        'dsh-agent-loop': { agents: [] },
+      };
+      await Promise.all(modules.map(async name => {
+        const module = await loadPublic('@deepseek-ai/' + name);
+        return context.plugin(module.default ?? module, configs[name] ?? {});
+      }));
+      const stage = await import('../src/stage-supervisors.mjs');
+      const { entry: dshEntry } = await stage.stageDshSupervisor(dshInstallation, join(root, 'dsh-install'));
+      const plugin = await import(pathToFileURL(dshEntry).href);
+      await context.plugin(plugin, { projectService: { projectId, socket }, nativePath: '/fixture-must-not-start' });
+      const sessionId = SessionId('project-integration');
+      handle = await context.agents.create({
+        sessionId, meta: { cwd: root }, agentOptions: { provider: 'openai', model: 'fixture' },
+      });
+      const agent = handle.agent;
+      const toolSet = await context.tools.resolve({ agent, modelSelection: agent.model.current(), signal });
+      try {
+        async function call(name, args) {
+          const batch = await context.agents.withInitiator(agent, () => context.tools.execute({ agent, toolSet, signal,
+            calls: [{ type: 'tool-call', id: ToolCallId('integration-' + name), name, arguments: JSON.stringify(args) }] }));
+          return batch.results[0].result;
+        }
+        const status = await call('project_status', {});
+        assert.equal(status.isError, false, JSON.stringify(status));
+        assert.equal(status.value.projectId, projectId);
+        assert.equal((await call('herdr_dispatch', {})).isError, true);
+        assert.equal((await call('team_task_create', {})).isError, true);
+        const draft = await call('project_draft_task', {
+          expectedVersion: status.value.version, id: 'dsh-shared-draft', title: 'Verify shared project', kind: 'review',
+          executor: 'unassigned', dependencies: [], request: 'Read the shared artifact scope', scope: 'Read-only',
+          acceptanceCriteria: 'Report source and revision', access: 'read-only', risk: 'low',
+        });
+        assert.equal(draft.isError, false, JSON.stringify(draft));
+        const { entry } = await stage.stagePiSupervisor(installation, join(root, 'pi-extension'));
+        const piHost = start(pi, ['--mode', 'rpc', '--no-extensions', '--no-mcp', '--no-builtin-tools', '-e', entry], {
+          cwd: root, env: { ...process.env, PI_CODING_AGENT_DIR: home, PI_SUPERVISOR_PROJECT: projectId, PROJECT_BROKER_SOCKET: socket },
+        });
+        try {
+          await piHost.rpc({ type: 'prompt', message: '/supervisor' });
+          assert.ok(piHost.messages.some(row => row.type === 'extension_ui_request' &&
+            typeof row.message === 'string' && row.message.includes('dsh-shared-draft')));
+        } finally {
+          await piHost.close();
+        }
+      } finally {
+        toolSet.dispose();
+      }
+    } finally {
+      try { await handle?.dispose(); } finally {
+        await context.fiber.dispose();
+        await service.close('SIGTERM');
+      }
+    }
+  });
