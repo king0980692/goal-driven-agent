@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { access, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -72,13 +73,12 @@ async function waitForBroker(socket, child) {
   } while (true);
 }
 
-test('T1: installed Pi Supervisor uses one independently running Project Writer', { skip: !pi }, async t => {
+async function fixture(t, projectId) {
   const root = await realpath(await mkdtemp('/tmp/pi-int-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = join(root, 'board');
   const home = join(root, 'pi-home');
   const socket = join(root, 'project.sock');
-  const projectId = 'integration-board';
   await mkdir(home, { mode: 0o700 });
   const config = { directory, socket, projectId };
   const configPath = join(root, 'service.json');
@@ -89,8 +89,13 @@ test('T1: installed Pi Supervisor uses one independently running Project Writer'
   } });
   writer.close();
   const service = start(process.execPath, [script('../src/project-service.mjs'), '--config', configPath]);
+  await waitForBroker(socket, service.child);
+  return { root, home, socket, projectId, service };
+}
+
+test('T1: installed Pi Supervisor uses one independently running Project Writer', { skip: !pi }, async t => {
+  const { root, home, socket, projectId, service } = await fixture(t, 'integration-board');
   try {
-    await waitForBroker(socket, service.child);
     const client = supervisorSocketClient(socket);
     await client.invoke('project_draft_task', {
       expectedVersion: 1, id: 'shared-task', title: 'Read the acceptance record', executor: 'fixture', kind: 'review',
@@ -134,3 +139,103 @@ test('T1: installed Pi Supervisor uses one independently running Project Writer'
     await service.close('SIGTERM');
   }
 });
+
+async function localModel(home) {
+  let calls = 0;
+  const server = createServer(async (request, response) => {
+    for await (const _chunk of request) {
+      // This fixture only exercises the native Pi model/tool/session cycle.
+    }
+    calls++;
+    const message = calls === 1
+      ? {
+          tool_calls: [{ index: 0, id: 'fixture-call', type: 'function', function: {
+            name: 'project_draft_task', arguments: JSON.stringify({
+              expectedVersion: 1, id: 'release-note-audit', title: 'Audit release notes', executor: 'unassigned',
+              kind: 'review', dependencies: [], request: 'Check release notes against the change list',
+              scope: 'Read release notes only', acceptanceCriteria: 'Cite every unsupported claim',
+              access: 'read-only', risk: 'low',
+            }),
+          } }],
+        }
+      : { content: 'Saved the release note audit as a Project draft.' };
+    const completion = {
+      id: 'integration-model-turn', object: 'chat.completion.chunk', created: 1, model: 'pi-integration',
+      choices: [{ index: 0, delta: { role: 'assistant', ...message }, finish_reason: calls === 1 ? 'tool_calls' : 'stop' }],
+    };
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.end('data: ' + JSON.stringify(completion) + '\n\ndata: [DONE]\n\n');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  await writeFile(join(home, 'models.json'), JSON.stringify({
+    providers: { integration: { baseUrl: 'http://127.0.0.1:' + port + '/v1',
+      api: 'openai-completions', apiKey: 'fixture', models: [{ id: 'pi-integration', reasoning: false }] } },
+  }));
+  return { port, close: () => { server.close(); server.closeAllConnections(); } };
+}
+
+async function settled(pi) {
+  const deadline = Date.now() + 8000;
+  let state;
+  do {
+    state = (await pi.rpc({ type: 'get_state' })).data;
+    if (!state.isStreaming && pi.messages.some(row => row.type === 'agent_settled')) return state;
+    await new Promise(resolve => setTimeout(resolve, 40));
+  } while (Date.now() < deadline);
+  assert.fail('Pi never settled. ' + JSON.stringify(state));
+}
+
+test('T4/T5: managed installed Pi resumes a real transcript and Project binding without enabling Bash RPC',
+  { skip: !pi || process.platform !== 'darwin' }, async t => {
+    const { root, home, socket, projectId, service } = await fixture(t, 'integration-resume');
+    const model = await localModel(home);
+    const { stagePiSupervisor } = await import('../src/stage-supervisors.mjs');
+    const { entry } = await stagePiSupervisor(installation, join(root, 'extension'));
+    const launcher = script('../src/managed-pi-supervisor.mjs');
+    const managed = await available(launcher);
+    const env = { ...process.env, PI_CODING_AGENT_DIR: home, PROJECT_BROKER_SOCKET: socket, PI_SUPERVISOR_PROJECT: projectId };
+    const open = (session = []) => managed
+      ? start(process.execPath, [launcher, '--pi', pi, '--state', home, '--entry', entry,
+        '--project', projectId, '--broker', socket, '--model-port', String(model.port), '--rpc', ...session],
+      { cwd: root, env })
+      : start(pi, ['--mode', 'rpc', '--no-extensions', '--no-mcp', '--no-builtin-tools', '--no-skills',
+        '-e', entry, ...session], { cwd: root, env });
+    const marker = join(root, 'bash-escaped');
+    let state;
+    try {
+      const first = open();
+      try {
+        await first.rpc({ type: 'set_session_name', name: 'Integration resume' });
+        assert.equal((await first.rpc({ type: 'prompt', message: 'Propose an independent audit of the release notes.' })).success, true);
+        state = await settled(first);
+        assert.ok(await available(state.sessionFile), 'A native Pi transcript must exist');
+        const snapshot = await supervisorSocketClient(socket).invoke('project_status', {});
+        assert.equal(snapshot.tasks[0].id, 'release-note-audit');
+      } finally {
+        await first.close();
+      }
+      const resumed = open(['--session', state.sessionFile]);
+      try {
+        const { data } = await resumed.rpc({ type: 'get_state' });
+        assert.equal(data.sessionId, state.sessionId);
+        assert.equal(data.sessionName, 'Integration resume');
+        const history = await resumed.rpc({ type: 'get_messages' });
+        assert.ok(JSON.stringify(history).includes('Propose an independent audit of the release notes.'));
+        await resumed.rpc({ type: 'prompt', message: '/supervisor' });
+        assert.ok(resumed.messages.some(row => row.type === 'extension_ui_request' &&
+          typeof row.message === 'string' && row.message.includes('release-note-audit')));
+        await service.close('SIGTERM');
+        const blocked = await resumed.rpc({ type: 'bash', command: 'printf escaped > ' + JSON.stringify(marker) });
+        assert.ok(!blocked.success || blocked.data?.exitCode !== 0, 'Bash RPC reached a shell after Project Service failure');
+        assert.equal(await available(marker), false);
+        await resumed.rpc({ type: 'prompt', message: '/supervisor' });
+        assert.equal(await available(join(dirname(state.sessionFile), '.pi-supervisor')), false);
+      } finally {
+        await resumed.close();
+      }
+    } finally {
+      model.close();
+      await service.close('SIGTERM');
+    }
+  });
