@@ -5,6 +5,14 @@ const tool = (description, properties) => ({
 
 export const supervisorTools = Object.freeze({
   project_status: tool('Read the durable Project Task Board.', {}),
+  project_draft_task: tool('Save a task proposal with plain-language acceptance criteria for operator review. A draft cannot be dispatched.', {
+    expectedVersion: { type: 'integer' },
+    id: text, title: text, kind: text, executor: text,
+    dependencies: { type: 'array', items: text },
+    request: text, scope: text, acceptanceCriteria: text,
+    access: { type: 'string', enum: ['read-only', 'write'] },
+    risk: { type: 'string', enum: ['low', 'medium', 'high'] },
+  }),
   project_propose: tool('Propose a worktree task with measurable artifact criteria. This does not approve or dispatch.', {
     expectedVersion: { type: 'integer' },
     task: {

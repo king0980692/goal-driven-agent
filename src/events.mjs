@@ -31,6 +31,9 @@ function createTask(state, event) {
     kind: string(task.kind, 'task kind', 128), executor: string(task.executor, 'executor', 256),
     dependencies, mandate, state: 'pending', evidenceRefs: [], ...(retry && { retryOf: retry.id }),
     ...(acceptance && { acceptance }),
+    ...(task.acceptanceCriteria !== undefined && {
+      acceptanceCriteria: string(task.acceptanceCriteria, 'draft acceptance criteria'),
+    }),
   });
 }
 

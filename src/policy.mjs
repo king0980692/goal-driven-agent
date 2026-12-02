@@ -56,6 +56,8 @@ export function eligibleDispatch(state, binding) {
   requireThat(state.gateState === 'approved', 'GATE_CLOSED', 'Project has no active dispatch gate');
   requireThat(task && task.goalVersion === state.goal.version && !task.origin, 'TASK_INELIGIBLE',
     'Dispatch requires a native Project task under the active goal');
+  requireThat(task.acceptanceCriteria === undefined || task.acceptance, 'OBJECTIVE_REVIEW_REQUIRED',
+    'This task is a draft. Record its objective acceptance before preparing delivery.');
   requireThat(task.state === 'pending' && !task.delivery, 'DELIVERY_EXISTS', 'Task has already been claimed');
   requireThat(task.dependencies.every(id => taskById(state, id)?.resolution?.outcome === 'verified'),
     'DEPENDENCY_UNVERIFIED', 'All dependencies require independent verification');

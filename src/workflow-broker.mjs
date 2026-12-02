@@ -63,6 +63,16 @@ export function createWorkflowBroker({ writer, projectId, runtime, workers, cloc
 
   const handlers = {
     project_status() { return load(); },
+    project_draft_task({ expectedVersion, id, title, kind, executor, dependencies, request, scope, acceptanceCriteria, access, risk }) {
+      const state = commit(integer(expectedVersion, 'expected Project version', 1), {
+        type: 'create_task',
+        task: {
+          id, title, kind, executor, dependencies, acceptanceCriteria, goalVersion: load().goal.version,
+          member: 'claude-primary', mandate: { request, scope, access, risk },
+        },
+      });
+      return taskById(state, id);
+    },
     project_propose({ task, expectedVersion }) {
       integer(expectedVersion, 'expected Project version', 1);
       requireThat(task?.acceptance, 'OBJECTIVE_REVIEW_REQUIRED', 'A proposed workflow task needs artifact acceptance criteria');
