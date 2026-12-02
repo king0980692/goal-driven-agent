@@ -73,7 +73,8 @@ export function createWorkflowBroker({ writer, projectId, runtime, workers, cloc
       identifier(workerId, 'worker ID');
       const state = load();
       const worker = Object.hasOwn(registeredWorkers, workerId) && registeredWorkers[workerId];
-      requireThat(worker && taskById(state, taskId)?.executor === worker.executor, 'TARGET_DENIED',
+      requireThat(worker, 'TARGET_DENIED', 'Worker is not registered through a versioned Herdr receiver');
+      requireThat(taskById(state, taskId)?.executor === worker.executor, 'TARGET_DENIED',
         'Task executor must match an explicitly registered worker');
       const commandId = randomUUID();
       const approvalId = randomUUID();
