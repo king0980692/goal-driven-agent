@@ -26,14 +26,14 @@ async function modelProxy(apiKey, clientKey) {
       const body = JSON.parse(Buffer.concat(chunks));
       const tools = body?.tools ?? [];
       if (body?.model !== modelId || !Array.isArray(tools) ||
-          tools.some(tool => tool?.type !== 'function' || !Object.hasOwn(supervisorTools, tool.name)) ||
           body.background || body.previous_response_id || body.conversation) return response.writeHead(400).end();
+      const declaredTools = tools.filter(tool => tool?.type === 'function' && Object.hasOwn(supervisorTools, tool.name));
       const abort = new AbortController();
       response.once('close', () => abort.abort());
       const result = await fetch(upstream, {
         method: 'POST', redirect: 'error', signal: abort.signal,
         headers: { 'content-type': 'application/json', authorization: 'Bearer ' + apiKey },
-        body: JSON.stringify({ ...body, store: false }),
+        body: JSON.stringify({ ...body, tools: declaredTools, store: false }),
       });
       response.writeHead(result.status, { 'content-type': result.headers.get('content-type') ?? 'application/json' });
       if (result.body) await pipeline(Readable.fromWeb(result.body), response);
@@ -72,7 +72,10 @@ export async function startPiModelProxy(state) {
         },
       },
     }), { mode: 0o600 });
-    return { port: Number(port), provider: 'workflow-model', model: modelId, close };
+    return {
+      port: Number(port), provider: 'workflow-model', model: modelId, clientKey,
+      contextWindow: model.contextWindow, maxTokens: model.maxTokens, close,
+    };
   } catch (error) {
     close();
     throw error;

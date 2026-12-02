@@ -1,0 +1,139 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { access, mkdir, mkdtemp, readFile, realpath, readdir, rm, writeFile } from 'node:fs/promises';
+import { homedir, userInfo } from 'node:os';
+import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { hash, identifier, requireThat } from '../src/contract.mjs';
+import { loadProject, openProjectWriter } from '../src/project-store.mjs';
+import { stageDshSupervisor, stagePiSupervisor } from '../src/stage-supervisors.mjs';
+import { supervisorSocketClient } from '../src/supervisor-socket.mjs';
+import { launchDshProject } from '../src/managed-dsh-supervisor.mjs';
+
+const stateRoot = join(homedir(), '.local', 'state', 'goal-driven-agent-integration');
+const repo = dirname(dirname(fileURLToPath(import.meta.url)));
+const [action, id, ...args] = process.argv.slice(2);
+const exists = path => access(path).then(() => true, () => false);
+
+function run(file, arguments_) {
+  const child = spawn(process.execPath, [join(repo, 'src', file), ...arguments_], { stdio: 'inherit' });
+  const stop = () => child.kill('SIGTERM');
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', code => resolve(code ?? 1));
+  }).finally(() => {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+  });
+}
+
+async function findPi() {
+  for (const directory of process.env.PATH?.split(':') ?? []) {
+    if (!directory.startsWith('/')) continue;
+    const candidate = join(directory, 'pi');
+    if (await exists(candidate)) return realpath(candidate);
+  }
+  throw new Error('Pi executable not found on PATH');
+}
+
+async function main() {
+  if (!action || action === '--help') {
+    console.log('Usage: project-test serve|pi|dsh|status PROJECT [--resume [SESSION_ID]]\n       project-test approve PROJECT COMMAND_ID\n       project-test list');
+    return;
+  }
+  if (action === 'list') {
+    for (const name of (await exists(stateRoot) ? await readdir(stateRoot) : []).sort()) {
+      if (await exists(join(stateRoot, name, 'board', 'project.sqlite'))) console.log(name);
+    }
+    return;
+  }
+  const projectId = identifier(id, 'Project ID');
+  const root = join(stateRoot, projectId);
+  const directory = join(root, 'board');
+  const link = join(root, 'connection.json');
+
+  if (action === 'serve') {
+    requireThat(!args.length, 'INVALID_INPUT', 'serve requires only a Project ID');
+    await mkdir(root, { mode: 0o700, recursive: true });
+    if (!await exists(join(directory, 'project.sqlite'))) {
+      try {
+        const initialized = openProjectWriter({ directory, projectId, initialize: {
+          at: Date.now(), goal: {
+            version: 1, approvalRef: 'draft:operator-approval-pending', acceptanceRef: 'draft:per-task-criteria',
+            evidenceRefs: [{ kind: 'draft', ref: 'project:' + projectId, sha256: hash(projectId) }],
+            dispatchLimit: 0, scope: [],
+          },
+        } });
+        initialized.close();
+      } catch (error) {
+        if (error.code !== 'PROJECT_EXISTS') throw error;
+      }
+    }
+    const sockets = await realpath(await mkdtemp('/tmp/project-handtest-'));
+    const config = {
+      projectId, directory, socket: join(sockets, 'supervisor.sock'),
+      operatorSocket: join(sockets, 'operator.sock'), operator: userInfo().username, connectionFile: link,
+    };
+    const configPath = join(sockets, 'service.json');
+    try {
+      await writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
+      process.exitCode = await run('project-service.mjs', ['--config', configPath]);
+    } finally {
+      await rm(sockets, { recursive: true, force: true });
+    }
+    return;
+  }
+
+  if (action === 'status') {
+    const state = loadProject({ directory, projectId });
+    console.log(JSON.stringify(state, null, 2));
+    return;
+  }
+  requireThat(['approve', 'pi', 'dsh'].includes(action), 'INVALID_INPUT', 'Unknown test action');
+  requireThat(await exists(link), 'BROKER_UNAVAILABLE', 'Start this Project with project-test serve first');
+  const { socket, operatorSocket } = JSON.parse(await readFile(link, 'utf8'));
+  if (action === 'approve') {
+    const commandId = identifier(args[0], 'Prepared Delivery command ID');
+    requireThat(args.length === 1, 'INVALID_INPUT', 'approve requires one prepared Delivery command ID');
+    const operator = supervisorSocketClient(operatorSocket);
+    const preview = await operator.invoke('approval_preview', { commandId });
+    console.log(JSON.stringify(preview, null, 2));
+    requireThat(process.stdin.isTTY, 'INTERACTIVE_REQUIRED', 'Approval requires your Terminal');
+    const input = createInterface({ input: process.stdin, output: process.stdout });
+    let confirmation;
+    try { confirmation = (await input.question('Type the exact command ID to approve: ')).trim(); }
+    finally { input.close(); }
+    requireThat(confirmation === commandId, 'APPROVAL_DECLINED', 'Approval was not recorded');
+    console.log(JSON.stringify(await operator.invoke('approval_confirm', { commandId }), null, 2));
+    return;
+  }
+  const state = await supervisorSocketClient(socket).invoke('project_status', {});
+  requireThat(state.projectId === projectId, 'PROJECT_MISMATCH', 'Project Service is serving a different Project');
+  const deployment = join(root, action + '-installation');
+  const home = join(root, action + '-state');
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  if (action === 'pi') {
+    requireThat(args.length === 0 || (args[0] === '--resume' && args.length === 1) ||
+      (args[0] === '--session' && args.length === 2), 'INVALID_INPUT', 'Pi supports --resume or --session ID');
+    const entry = join(deployment, 'index.ts');
+    if (!await exists(entry)) await stagePiSupervisor(join(homedir(), '.pi', 'pi-supervisor'), deployment);
+    const settings = join(home, 'settings.json');
+    if (!await exists(settings)) await writeFile(settings, JSON.stringify({ defaultProjectTrust: 'never' }), { mode: 0o600 });
+    process.exitCode = await run('managed-pi-supervisor.mjs', ['--pi', await findPi(), '--state', home,
+      '--entry', entry, '--project', projectId, '--broker', socket, '--existing-magpie', ...args]);
+  } else {
+    requireThat(args.length === 0 || (args[0] === '--resume' && args.length === 2), 'INVALID_INPUT', 'DSH supports --resume SESSION_ID');
+    const entry = join(deployment, 'teams', 'plugin.mjs');
+    if (!await exists(entry)) await stageDshSupervisor(join(homedir(), '.config', 'dsh-supervisor'), deployment);
+    process.exitCode = await launchDshProject({ install: realpathSync(deployment), home, entry, socket, projectId, session: args[1] });
+  }
+}
+
+try { await main(); } catch (error) {
+  console.error((error.code ?? 'ERROR') + ': ' + error.message);
+  process.exitCode = 1;
+}
