@@ -103,10 +103,10 @@ export function createWorkflowBroker({ writer, projectId, runtime, workers, cloc
       },
     }),
     operator: Object.freeze({
-      async approve({ commandId, operator, ref }) {
+      async approve({ commandId, operator, ref, expiresAt = clock() + 300_000 }) {
         const state = load();
         const plan = getPlan(state, commandId);
-        const next = commit(state.version, { ...plan, type: 'approve_dispatch', operator, ref });
+        const next = commit(state.version, { ...plan, type: 'approve_dispatch', operator, ref, expiresAt });
         return next.approvals.find(approval => approval.id === plan.approvalId);
       },
     }),

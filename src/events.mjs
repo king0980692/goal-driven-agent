@@ -160,8 +160,11 @@ export function applyEvent(previous, event) {
       requireThat(!state.approvals.some(approval => approval.id === id), 'APPROVAL_EXISTS', 'Approval ID already exists');
       const binding = dispatchBinding(state, event);
       eligibleDispatch(state, binding);
+      const expiresAt = event.expiresAt === undefined ? undefined :
+        integer(event.expiresAt, 'approval expiration', event.at + 1);
       state.approvals.push({
         id, binding, operator: string(event.operator, 'operator', 256), ref: string(event.ref, 'approval ref'), at: event.at,
+        ...(expiresAt !== undefined && { expiresAt }),
       });
       break;
     }

@@ -138,7 +138,7 @@ export function createRuntime({ writer, projectId, adapters = {}, clock = Date.n
     const now = clock();
     let adapter;
     try {
-      authorize(initial, binding);
+      authorize(initial, { ...binding, at: now });
       adapter = getAdapter(expectedTarget);
       requireThat(typeof adapter?.inspect === 'function' && typeof adapter.submit === 'function' &&
         typeof adapter.lookup === 'function', 'RECEIVER_UNAVAILABLE', 'Versioned receiver is unavailable');

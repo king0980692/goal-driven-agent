@@ -144,3 +144,38 @@ test('B-02: only registered supervisor methods are callable, including after att
   }
   assert.equal(f.sends(), 0);
 });
+
+test('D-01: prepared approval survives writer restart and expires while waiting for the same receiver', async t => {
+  const f = setup(t);
+  const { createWorkflowBroker } = await workflowModule();
+  const workers = { fixture: { target: f.dispatch.expectedTarget, executor: 'worker' } };
+  let time = 100;
+  const clock = () => time;
+  let writer = f.writer;
+  const makeBroker = () => createWorkflowBroker({ writer, projectId, workers, clock,
+    runtime: createRuntime({ writer, projectId, adapters: { native: f.receiver }, clock }),
+  });
+  const first = makeBroker();
+  const pi = attachPi(piSession('original'), { client: first.supervisor });
+  await pi.invoke('project_propose', { task: f.task, expectedVersion: f.status().version });
+  const plan = await pi.invoke('dispatch_prepare', { taskId: f.task.id, workerId: 'fixture' });
+  await first.operator.approve({ commandId: plan.commandId, operator: 'operator', ref: 'fixture:human', expiresAt: 200 });
+  writer.close();
+  writer = openProjectWriter(f.config);
+  t.after(() => writer.close());
+  const resumed = attachPi(piSession('resumed'), { client: makeBroker().supervisor });
+  f.receiver.inspect = async () => {
+    const error = new Error('Core lost');
+    error.code = 'CORE_DISCONNECTED';
+    throw error;
+  };
+  await assert.rejects(resumed.invoke('dispatch_submit', { commandId: plan.commandId }), { code: 'CORE_DISCONNECTED' });
+  assert.equal(f.sends(), 0);
+  assert.equal((await resumed.invoke('project_status', {})).approvals[0].expiresAt, 200);
+  time = 200;
+  await assert.rejects(resumed.invoke('dispatch_submit', { commandId: plan.commandId }), { code: 'APPROVAL_EXPIRED' });
+  const status = await resumed.invoke('project_status', {});
+  assert.equal(status.tasks[0].state, 'pending');
+  assert.equal(status.tasks[0].delivery, undefined);
+  assert.equal(f.sends(), 0);
+});

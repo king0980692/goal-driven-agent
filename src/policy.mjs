@@ -86,6 +86,8 @@ export function authorize(state, request) {
   const approval = state.approvals.find(row => row.id === request.approvalId);
   requireThat(approval && same(approval.binding, binding), 'APPROVAL_MISMATCH',
     'A recorded human approval must match the active goal, task, command, payload and target');
+  requireThat(approval.expiresAt === undefined || integer(request.at, 'dispatch timestamp') < approval.expiresAt,
+    'APPROVAL_EXPIRED', 'Operator approval has expired');
   return { task, binding, approval };
 }
 
