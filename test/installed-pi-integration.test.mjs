@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { access, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { hash } from '../src/contract.mjs';
 import { openProjectWriter } from '../src/project-store.mjs';
@@ -236,6 +236,36 @@ test('T4/T5: managed installed Pi resumes a real transcript and Project binding 
       }
     } finally {
       model.close();
+      await service.close('SIGTERM');
+    }
+  });
+
+test('T2 proposal: installed Pi and the configured live model persist a natural-language draft through Project Service',
+  { skip: !pi || process.platform !== 'darwin' || process.env.PI_INTEGRATION_LIVE_MODEL !== '1', timeout: 90_000 },
+  async t => {
+    const { root, home, socket, projectId, service } = await fixture(t, 'integration-natural-draft');
+    const { stagePiSupervisor } = await import('../src/stage-supervisors.mjs');
+    const { entry } = await stagePiSupervisor(installation, join(root, 'extension'));
+    const processHandle = start(process.execPath, [script('../src/managed-pi-supervisor.mjs'), '--pi', pi, '--state', home,
+      '--entry', entry, '--project', projectId, '--broker', socket, '--existing-magpie', '--rpc'], { cwd: root });
+    try {
+      const prompt = await processHandle.rpc({ type: 'prompt',
+        message: 'Use the Project workflow tools to persist one read-only task proposal. ID: inspect-test-readme. Title: Inspect test README. Request: identify assumptions in a fictional repository README. Scope: read-only review, no external actions. Acceptance: checklist with source references. Executor unassigned. No dependencies. Do not dispatch.' });
+      assert.equal(prompt.success, true, JSON.stringify(prompt));
+      const deadline = Date.now() + 60_000;
+      let draft;
+      const client = supervisorSocketClient(socket);
+      do {
+        draft = (await client.invoke('project_status', {})).tasks.find(task => task.id === 'inspect-test-readme');
+        if (draft || processHandle.messages.some(row => row.type === 'agent_settled')) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      } while (Date.now() < deadline);
+      assert.ok(draft, 'The live run did not create the draft. ' + JSON.stringify(processHandle.messages.filter(x =>
+        x.type === 'agent_error' || x.type === 'extension_error' || x.type === 'message_end').slice(-2)).slice(-1000));
+      assert.equal(draft.state, 'pending');
+      assert.equal(draft.delivery, undefined);
+    } finally {
+      await processHandle.close('SIGTERM');
       await service.close('SIGTERM');
     }
   });
