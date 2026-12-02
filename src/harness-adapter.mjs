@@ -3,9 +3,15 @@ import { loadProject } from './project-store.mjs';
 
 function attach(harness, sessionId, config) {
   string(sessionId, 'session ID', 256);
+  const sessionRef = Object.freeze({ harness, sessionId });
+  if (config.client) {
+    return Object.freeze({
+      sessionRef,
+      async invoke(method, params) { return config.client.invoke(method, params); },
+    });
+  }
   const directory = localPath(config.directory, 'Project directory');
   const projectId = string(config.projectId, 'Project ID', 128);
-  const sessionRef = Object.freeze({ harness, sessionId });
   const status = () => loadProject({ directory, projectId });
   return Object.freeze({
     sessionRef,

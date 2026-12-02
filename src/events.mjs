@@ -1,5 +1,5 @@
 import {
-  array, evidenceRefs, identifier, integer, object, pendingDelivery, requireThat, same, string, taskById,
+  array, evidenceRefs, hexDigest, identifier, integer, object, pendingDelivery, requireThat, same, string, taskById,
 } from './contract.mjs';
 import { importLegacy } from './legacy.mjs';
 import { authorize, dispatchBinding, eligibleDispatch, goal, validateReceipt, workScope, written } from './policy.mjs';
@@ -18,6 +18,11 @@ function createTask(state, event) {
   const mandate = object(task.mandate, 'mandate');
   for (const key of ['request', 'scope']) string(mandate[key], `mandate ${key}`);
   workScope(mandate);
+  let acceptance;
+  if (task.acceptance !== undefined) {
+    const { artifact, sha256 } = object(task.acceptance, 'acceptance criteria');
+    acceptance = { artifact: identifier(artifact, 'worktree artifact filename'), sha256: hexDigest(sha256, 'artifact digest') };
+  }
   const retry = task.retryOf === undefined ? undefined : taskById(state, task.retryOf);
   requireThat(task.retryOf === undefined || retry?.resolution?.outcome === 'not_delivered', 'RECONCILE_REQUIRED',
     'A new attempt requires a prior independent not-delivered resolution');
@@ -25,6 +30,7 @@ function createTask(state, event) {
     id, goalVersion: task.goalVersion, title: string(task.title, 'title', 160), member: string(task.member, 'member', 128),
     kind: string(task.kind, 'task kind', 128), executor: string(task.executor, 'executor', 256),
     dependencies, mandate, state: 'pending', evidenceRefs: [], ...(retry && { retryOf: retry.id }),
+    ...(acceptance && { acceptance }),
   });
 }
 
@@ -74,6 +80,14 @@ function recordObservation(state, event) {
 
 function review(state, event) {
   const task = openDelivery(state, event, true);
+  const objective = event.type === 'accept_delivery';
+  requireThat(event.outcome !== 'verified' || !task.acceptance || objective, 'OBJECTIVE_REVIEW_REQUIRED',
+    'The configured artifact must be independently read and verified');
+  if (objective) {
+    requireThat(task.acceptance && event.outcome === 'verified' &&
+      task.delivery.observation?.report?.kind === 'DONE' && task.delivery.receipts.some(written),
+    'RESULT_NOT_READY', 'Artifact acceptance requires a witnessed delivery and matching DONE');
+  }
   requireThat(task.state !== 'dispatching', 'RECONCILE_REQUIRED', 'Wait for the attempt to finish or recover the recorded intent');
   const reviewer = string(event.reviewer, 'reviewer', 256);
   const executor = task.executor ?? string(event.legacyExecutor, 'legacy executor', 256);
@@ -84,9 +98,14 @@ function review(state, event) {
   requireThat(['verified', 'not_delivered'].includes(event.outcome), 'INVALID_INPUT', 'Unknown review outcome');
   const required = event.outcome === 'verified' ? 'artifact' : 'no_write_proof';
   requireThat(refs.some(ref => ref.kind === required), 'REVIEW_EVIDENCE_REQUIRED', `Review requires ${required}`);
+  if (objective) {
+    requireThat(refs[0].kind === 'artifact' && refs[0].sha256 === task.acceptance.sha256 &&
+      refs[0].ref === task.delivery.expectedTarget.cwd + '/' + task.acceptance.artifact,
+    'ARTIFACT_MISMATCH', 'Verified artifact must match the approved path and digest');
+  }
   requireThat(event.outcome !== 'not_delivered' || !task.delivery.receipts.some(written), 'RECEIPT_CONFLICT',
     'Recorded write or observed turn conflicts with not-delivered resolution');
-  task.state = 'closed';
+  task.state = objective ? 'accepted' : 'closed';
   task.evidenceRefs = [...(task.evidenceRefs ?? []), ...refs];
   task.resolution = { outcome: event.outcome, reviewer, executor, evidenceRefs: refs, at: event.at };
 }
@@ -115,7 +134,8 @@ export function applyEvent(previous, event) {
       if (event.gateState === 'closed') {
         requireThat(!state.tasks.some(pendingDelivery) &&
           state.tasks.some(task => task.goalVersion === state.goal.version && task.resolution?.outcome === 'verified') &&
-          state.tasks.filter(task => !task.origin && task.goalVersion === state.goal.version).every(task => task.state === 'closed'),
+          state.tasks.filter(task => !task.origin && task.goalVersion === state.goal.version)
+            .every(task => task.state === 'closed' || task.state === 'accepted'),
         'RECONCILE_REQUIRED', 'Closing the Project requires verified work and adjudication of all open work');
       }
       state.gateState = event.gateState;
@@ -127,6 +147,14 @@ export function applyEvent(previous, event) {
     case 'create_task':
       createTask(state, event);
       break;
+    case 'prepare_dispatch': {
+      const binding = dispatchBinding(state, event);
+      eligibleDispatch(state, binding);
+      const plans = state.dispatchPlans ??= [];
+      requireThat(!plans.some(plan => plan.commandId === binding.commandId), 'COMMAND_EXISTS', 'Command ID already prepared');
+      plans.push({ ...binding, approvalId: identifier(event.approvalId, 'approval ID'), at: event.at });
+      break;
+    }
     case 'approve_dispatch': {
       const id = string(event.approvalId, 'approval ID', 256);
       requireThat(!state.approvals.some(approval => approval.id === id), 'APPROVAL_EXISTS', 'Approval ID already exists');
@@ -154,6 +182,7 @@ export function applyEvent(previous, event) {
       if (!recordObservation(state, event)) return previous;
       break;
     case 'review_delivery':
+    case 'accept_delivery':
       review(state, event);
       break;
     case 'import_legacy':
