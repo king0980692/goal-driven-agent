@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 
 export const LOCAL = 'local';
+export const EXEC_MAX_SECONDS = 600;
 
 function run(binary, args, { timeoutMs, input, signal } = {}) {
   return new Promise((resolve, reject) => {
@@ -36,8 +37,10 @@ export function createHc({ binary = 'hc' } = {}) {
         .map(({ name, target, via }) => ({ name, target, via: Boolean(via) }));
     },
     // Runs a shell line without a terminal and reports its exit code instead of throwing on non-zero.
+    // hc ends the command after its own timeout (60 s unless told, at most 600 s), so the limit is passed on to hc too.
     async exec(machine, line, { timeoutMs = 120_000 } = {}) {
-      return run(binary, ['exec', ...on(machine), line], { timeoutMs });
+      const seconds = Math.min(EXEC_MAX_SECONDS, Math.max(1, Math.ceil(timeoutMs / 1000)));
+      return run(binary, ['exec', ...on(machine), '--timeout', String(seconds), line], { timeoutMs: (seconds + 30) * 1000 });
     },
     async start({ machine, name, cwd, argv, labels = {} }) {
       const args = ['run', '--bg', '--no-parent', '--json', '--name', name, '--cwd', cwd, ...on(machine)];

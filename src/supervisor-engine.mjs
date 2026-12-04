@@ -4,7 +4,7 @@ import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/prom
 import { createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { hash, requireThat } from './contract.mjs';
-import { LOCAL } from './hc.mjs';
+import { EXEC_MAX_SECONDS, LOCAL } from './hc.mjs';
 import { discoverMachines, KNOWN_AGENTS } from './machines.mjs';
 import { parsePlan, renderPlan, validateTasks } from './plan.mjs';
 
@@ -237,8 +237,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       `- Work only inside the current directory. It is a git worktree on branch ${branch}.`,
       '- Do not start other agents and do not touch other branches.',
       '- Do not read, search or change anything outside the current directory. If a tool you need is missing, say so in BLOCKED.md instead of hunting for it across the machine.',
-      `- The supervisor will merge your branch and run this acceptance command: ${row.verify}`,
+      `- The supervisor will merge your branch and, on this machine, run this acceptance command: ${row.verify}`,
       '- Run that command yourself before finishing.',
+      '- If agent-browser is installed, use it to try what you built the way a user would (agent-browser skills get core shows how).',
       `- When finished, commit everything and run: git push origin HEAD:refs/heads/${branch}`,
       '- If you cannot finish, write the reason to BLOCKED.md, commit it and push the same way. Do not wait for answers; nobody is watching.',
       ...(previous ? ['', `The previous attempt failed: ${previous.reason}`] : []),
@@ -272,7 +273,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       `Could not prepare a worktree on ${machine.name}: ${tail(prepared.stderr || prepared.stdout, 400)}`);
     const worktree = prepared.stdout.trim().split('\n').at(-1);
     // The worker gets the machine's login PATH so the agent and the project's own tools are found.
-    const argv = [...(machine.path ? ['env', `PATH=${machine.path}`] : []), ...(agentCommands[agent] ?? [agent]), workerPrompt(row, branch)];
+    const argv = ['env', ...(machine.path ? [`PATH=${machine.path}`] : []), `AGENT_BROWSER_SESSION=${browserSession(row, { number }, 'worker')}`,
+      ...(agentCommands[agent] ?? [agent]), workerPrompt(row, branch)];
     const started = await hc.start({ machine: machine.name, name: `psv-${state.runId}-${slug}-a${number}`, cwd: worktree, argv,
       // herdr shows every new agent terminal as a tab in whatever workspace the user has focused; this label keeps
       // workers out of the user's own workspaces, so they appear only in the task's workspace opened below.
@@ -308,6 +310,52 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return attempt;
   }
 
+  // Each check gets its own browser session for agent-browser, so checks and workers running side by side never share one.
+  const browserSession = (row, attempt, what) => `psv-${projectKey}-${row.id}-a${attempt.number}-${what}`.replace(/[^A-Za-z0-9_-]/gu, '-');
+
+  // Runs the acceptance command in the local scratch checkout. A check that starts a server gets a port nobody else uses.
+  async function checkHere(row, attempt, scratch) {
+    const port = await new Promise(resolve => {
+      const probe = createServer().listen(0, '127.0.0.1', () => { const { port: free } = probe.address(); probe.close(() => resolve(free)); });
+    });
+    return command('/bin/sh', ['-c', row.verify], { cwd: scratch, timeoutMs: budgets.verifyMinutes * 60_000,
+      env: { ...process.env, PSV_PORT: String(port), PORT: String(port), AGENT_BROWSER_SESSION: browserSession(row, attempt, 'verify') } });
+  }
+
+  // Runs the acceptance command on the machine the worker used, which by construction has what the task needs (a GPU,
+  // Linux, a browser). The merged commit travels there through the machine's repository copy; the worker's own checkout
+  // is not used. The command's exit code decides, as it does locally.
+  async function checkOn(row, attempt, merged) {
+    const machine = (await discover({ hc, now })).find(candidate => candidate.name === attempt.machine);
+    if (!machine) return { code: 1, stdout: '', stderr: `${attempt.machine} is no longer in hc` };
+    const { worker: hub, supervisor: pushTo } = route(machine);
+    const ref = `refs/heads/psv-verify/${state.runId}/${row.id}-a${attempt.number}`;
+    if (pushTo) await gitOk(['push', '-q', '-f', pushTo, `${merged}:${ref}`], `send the merged result to ${machine.name}`);
+    // The command and the checkout around it must fit in one hc exec, which hc caps at ten minutes.
+    const seconds = Math.min(budgets.verifyMinutes * 60, EXEC_MAX_SECONDS - 60);
+    const session = browserSession(row, attempt, 'verify');
+    const script = [
+      ...(machine.path ? [`PATH=${shq(machine.path)}`, 'export PATH'] : []), `root=${workRoot}/${shq(projectKey)}`,
+      `[ -d "$root/repo/.git" ] || git clone -q ${hub} "$root/repo"`, 'cd "$root/repo" || exit 97',
+      `git fetch -q origin ${shq(`+${ref}:refs/psv-verify/check`)} || exit 97`,
+      `dir="$root/verify/"${shq(`${state.runId}-${row.id}-a${attempt.number}`.replace(/[^A-Za-z0-9_-]/gu, '-'))}`,
+      'git worktree remove --force "$dir" >/dev/null 2>&1; rm -rf "$dir"; git worktree prune',
+      'git worktree add -q --detach "$dir" refs/psv-verify/check || exit 97',
+      'cd "$dir"',
+      `PSV_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' 2>/dev/null || echo $((20000 + $$ % 20000)))`,
+      `PORT=$PSV_PORT; AGENT_BROWSER_SESSION=${shq(session)}; export PSV_PORT PORT AGENT_BROWSER_SESSION`,
+      `if command -v timeout >/dev/null 2>&1; then timeout ${seconds} sh -c ${shq(row.verify)}; else sh -c ${shq(row.verify)}; fi`,
+      'code=$?',
+      'command -v agent-browser >/dev/null 2>&1 && agent-browser close >/dev/null 2>&1',
+      'cd "$root/repo"; git worktree remove --force "$dir" >/dev/null 2>&1; rm -rf "$dir"; git worktree prune',
+      'exit $code',
+    ].join('\n');
+    const result = await hc.exec(machine.name, script, { timeoutMs: (seconds + 60) * 1000 })
+      .catch(error => ({ code: 1, stdout: '', stderr: error.message }));
+    if (pushTo) await git(['push', '-q', pushTo, '--delete', ref]);
+    return { ...result, timedOut: result.code === 124 };
+  }
+
   // Merges the worker's branch into a scratch checkout of the integration branch and runs the acceptance command there.
   // Nothing the worker says is trusted: only the pushed commits and the command's exit code count.
   async function verify(row, attempt) {
@@ -330,16 +378,12 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       if (merge.code !== 0) return { ok: false, reason: `merge conflict with the integration branch: ${tail(merge.stdout + merge.stderr, 600)}` };
       const blocked = await readFile(join(scratch, 'BLOCKED.md'), 'utf8').catch(() => undefined);
       if (blocked !== undefined) return { ok: false, reason: `the worker reported it is blocked: ${tail(blocked, 800)}` };
-      // A check that starts a server gets a port nobody else is using, so checks never collide.
-      const port = await new Promise(resolve => {
-        const probe = createServer().listen(0, '127.0.0.1', () => { const { port: free } = probe.address(); probe.close(() => resolve(free)); });
-      });
-      const check = await command('/bin/sh', ['-c', row.verify], { cwd: scratch, timeoutMs: budgets.verifyMinutes * 60_000,
-        env: { ...process.env, PSV_PORT: String(port), PORT: String(port) } });
-      if (check.code !== 0) {
-        return { ok: false, reason: `acceptance command ${check.timedOut ? 'timed out' : `exited ${check.code}`}: ${tail(check.stdout + check.stderr)}` };
-      }
       const merged = (await command('git', ['-C', scratch, 'rev-parse', 'HEAD'])).stdout.trim();
+      const check = attempt.machine === LOCAL ? await checkHere(row, attempt, scratch) : await checkOn(row, attempt, merged);
+      if (check.code !== 0) {
+        const where = attempt.machine === LOCAL ? '' : ` on ${attempt.machine}`;
+        return { ok: false, reason: `acceptance command${where} ${check.timedOut ? 'timed out' : `exited ${check.code}`}: ${tail(check.stdout + check.stderr)}` };
+      }
       if (origin) {
         const push = await git(['push', '-q', 'origin', `${merged}:refs/heads/${INTEGRATION}`]);
         requireThat(push.code === 0, 'GIT_FAILED', `Could not publish the integration branch: ${tail(push.stderr, 400)}`);

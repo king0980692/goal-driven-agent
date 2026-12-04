@@ -26,7 +26,7 @@ agents=
 for a in ${KNOWN_AGENTS.join(' ')}; do command -v "$a" >/dev/null 2>&1 && agents="$agents $a"; done
 git=no; command -v git >/dev/null 2>&1 && git=yes
 tools=
-for t in node npm pnpm bun python3 uv cargo go docker make gcc; do command -v "$t" >/dev/null 2>&1 && tools="$tools $t"; done
+for t in node npm pnpm bun python3 uv cargo go docker make gcc agent-browser; do command -v "$t" >/dev/null 2>&1 && tools="$tools $t"; done
 echo "os=$os"; echo "arch=$arch"; echo "cpus=$cpus"; echo "mem_gb=$mem"; echo "gpu=$gpu"; echo "agents=$agents"; echo "git=$git"; echo "tools=$tools"; echo "path=$login_path"
 `.trim();
 
