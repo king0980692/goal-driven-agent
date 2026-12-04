@@ -4,7 +4,7 @@
 
 ```sh
 python3 bench/webgen/show.py            # 列出 101 題;加題號看全文與測試案例,加關鍵字篩選
-bench/webgen/tmux.sh 000010          # 一次做完下面兩步,並開三個 pane(Supervisor、評測、log)
+bench/webgen/tmux.sh 000010 000046   # 啟動並在 tmux session「webgen」中每題開一個 window(Supervisor、評測、log 三個 pane)
 bench/webgen/start.sh 000010      # 建立 runs/000010,把題目交給 pi-supervisor(在 hc terminal 內執行)
 bench/webgen/eval.sh 000010       # 取出 psv/integration 的成品,啟動網站,跑該題的 UI 測試案例
 ```

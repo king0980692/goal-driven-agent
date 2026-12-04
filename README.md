@@ -19,7 +19,7 @@ pi-supervisor reset            # 清除這個資料夾的目標、plan.md 與所
 1. Supervisor 讀取 repo 與機器清單,寫出 `plan.md`。每個任務帶一條驗收指令。已存在或手動修改過的 `plan.md` 會被接續。
 2. 可開始的任務依 `needs` 配到符合特性的機器。機器特性(OS、架構、CPU、記憶體、GPU、已安裝的 agent 與常用工具如 node、python3、docker)由 `hc exec` 自動探測並快取一天。
 3. 每個 Worker 在該機器的獨立 worktree 與分支 `psv/<run>/<task>-a<n>` 工作,完成後推送分支。
-4. Supervisor 把分支合併到乾淨的 checkout,並在該任務所派往的機器上執行驗收指令(因此能用到任務 `needs` 的工具,如 GPU、Linux 或瀏覽器;遠端驗收單次上限 9 分鐘)。通過才推進 `psv/integration`;Worker 的自述不算數。你自己的分支不會被更動。機器裝有 [agent-browser](https://www.npmjs.com/package/agent-browser) 時,網站類任務的驗收會用真的瀏覽器操作頁面,每次驗收與每個 Worker 各用獨立的瀏覽器 session。
+4. Supervisor 把分支合併到乾淨的 checkout,並在該任務所派往的機器上執行驗收指令(因此能用到任務 `needs` 的工具,如 GPU 或 Linux;遠端驗收單次上限 9 分鐘)。通過才推進 `psv/integration`;Worker 的自述不算數。你自己的分支不會被更動。
 5. 失敗的任務自動重派,用完次數後由 Supervisor 改寫計畫。達到預算上限即停止,以 `/supervisor-resume` 解除。
 
 每次派工會在 Worker 所在機器的 herdr 以 git worktree 開啟該任務的 workspace,顯示該 Worker 的 terminal;同一專案的任務都歸在一個以專案命名的 workspace 底下,最後一個任務結束時一併關閉。Worker 在其他機器時,這台的 herdr 也會開一個。任務驗收後自動關閉。Worker 的 terminal 帶有 `herdr-native.hidden=1` 標籤,herdr 不會把它加進你原有的 workspace。該機器沒有執行中的 herdr 時略過,也可在 `config.json` 設 `"workspaces": false` 關閉。
