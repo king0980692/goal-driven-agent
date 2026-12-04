@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createHc, LOCAL } from '../src/hc.mjs';
+import { parseProbe } from '../src/machines.mjs';
+import { parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
+import { nextNudge } from '../src/pi-supervisor-extension.mjs';
+import { createEngine, INTEGRATION } from '../src/supervisor-engine.mjs';
+
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+
+// The stand-in worker does what the prompt asks unless the task description carries a MODE_ marker.
+const agentScript = `#!/bin/sh
+id=$(printf '%s' "$1" | sed -n '1s/.*task \\([^:]*\\):.*/\\1/p')
+branch=$(git rev-parse --abbrev-ref HEAD)
+case "$1" in *MODE_SILENT*) exit 0 ;; esac
+case "$1" in *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
+git add -A
+git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
+git push -q origin "HEAD:refs/heads/$branch"
+`;
+
+// Implements the hc surface the engine uses by running everything on this host.
+function localHc() {
+  const terminals = new Map();
+  return {
+    started: [],
+    machines: async () => [],
+    exec: (_machine, line) => new Promise(resolve => execFile('/bin/sh', ['-c', line], (error, stdout, stderr) =>
+      resolve({ code: error ? error.code ?? 1 : 0, stdout, stderr }))),
+    async start({ machine, name, cwd, argv }) {
+      const address = `t${terminals.size + 1}`;
+      const child = spawn(argv[0], argv.slice(1), { cwd, stdio: 'ignore' });
+      terminals.set(address, new Promise(resolve => child.on('exit', resolve)));
+      this.started.push({ machine, name, cwd, argv });
+      return { address };
+    },
+    async wait(terminal) {
+      if (!terminals.has(terminal)) throw Object.assign(new Error('no terminal'), { code: 'HC_ERROR' });
+      await terminals.get(terminal);
+      return { ended: true, reason: 'exit' };
+    },
+    screens: {},
+    pressed: [],
+    async read(terminal) { return this.screens[terminal]?.shift() ?? ''; },
+    async keys(terminal, keys) { this.pressed.push([terminal, ...keys]); },
+    kill: async () => {},
+  };
+}
+
+function fixture(t, { machines, budgets } = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'psv-test-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'project');
+  execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+  writeFileSync(join(repo, 'README.md'), 'fixture\n');
+  git(repo, 'add', '-A');
+  git(repo, '-c', 'user.name=t', '-c', 'user.email=t@localhost', 'commit', '-qm', 'initial');
+  const agent = join(root, 'agent.sh');
+  writeFileSync(agent, agentScript);
+  chmodSync(agent, 0o755);
+  const hc = localHc();
+  const local = { name: LOCAL, usable: true, slots: 4, cpus: 8, agents: ['fake'], tags: ['macos', 'fake'] };
+  const open = () => createEngine({
+    repo, hc, discover: async () => machines ?? [local],
+    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets },
+  });
+  return { root, repo, hc, open };
+}
+
+const taskOf = (id, extra = {}) => ({ id, title: `Make ${id}`, description: `Create ${id}.txt`, verify: `test -f ${id}.txt`, ...extra });
+const statusOf = (result, id) => result.tasks.find(row => row.id === id).status;
+
+test('plan.md round-trips and rejects plans that cannot run', () => {
+  const tasks = validateTasks([taskOf('T1', { needs: ['GPU'] }), taskOf('T2', { depends: ['T1'], agent: 'claude' })]);
+  const text = renderPlan({ goal: 'Ship it', tasks: tasks.map(row => ({ ...row, status: 'pending' })) });
+  const parsed = parsePlan(text);
+  assert.equal(parsed.goal, 'Ship it');
+  assert.deepEqual(validateTasks(parsed.tasks), tasks);
+  assert.deepEqual(tasks[0].needs, ['gpu']);
+  assert.throws(() => validateTasks([taskOf('A', { depends: ['B'] }), taskOf('B', { depends: ['A'] })]), /cycle/u);
+  assert.throws(() => validateTasks([taskOf('A', { depends: ['missing'] })]), /unknown task/u);
+  assert.throws(() => validateTasks([{ ...taskOf('A'), verify: '' }]), /Verify command/u);
+  assert.throws(() => validateTasks([taskOf('A'), taskOf('A')]), /unique/u);
+});
+
+test('a verified task is merged into the integration branch and the user branch is untouched', async t => {
+  const { repo, hc, open } = fixture(t);
+  const engine = await open();
+  const head = git(repo, 'rev-parse', 'main');
+  await engine.writePlan({ goal: 'Two files', tasks: [taskOf('T1'), taskOf('T2', { depends: ['T1'] })] });
+
+  const first = await engine.dispatch();
+  assert.deepEqual(first.dispatched.map(row => row.taskId), ['T1'], 'T2 waits for its dependency');
+  assert.match(hc.started[0].argv.at(-1), /acceptance command: test -f T1\.txt/u);
+  await assert.rejects(engine.dispatch({ taskId: 'T2' }), { code: 'NOT_READY' });
+
+  const collected = await engine.collect();
+  assert.equal(collected.settled[0].outcome, 'done');
+  assert.equal(statusOf(collected, 'T1'), 'done');
+  await engine.dispatch();
+  const done = await engine.collect();
+  assert.equal(done.complete, true);
+
+  assert.equal(git(repo, 'show', `${INTEGRATION}:T1.txt`), 'done');
+  assert.equal(git(repo, 'show', `${INTEGRATION}:T2.txt`), 'done');
+  assert.equal(git(repo, 'rev-parse', 'main'), head);
+  assert.equal(git(repo, 'status', '--porcelain', '--untracked-files=all'), '?? plan.md');
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /### T2 — Make T2\n\n- status: done/u);
+});
+
+test('a worker that reports nothing, the wrong thing, or a blocker does not complete its task', async t => {
+  const { repo, open } = fixture(t, { budgets: { maxAttempts: 1 } });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [
+    taskOf('silent', { description: 'MODE_SILENT' }), taskOf('mistake', { description: 'MODE_WRONG' }),
+    taskOf('blocked', { description: 'MODE_BLOCKED' }),
+  ] });
+  await engine.dispatch();
+  const reasons = {};
+  for (let round = 0; round < 3 && Object.keys(reasons).length < 3; round++) {
+    for (const row of (await engine.collect()).settled) reasons[row.taskId] = row;
+  }
+  assert.match(reasons.silent.reason, /pushed no commits/u);
+  assert.match(reasons.mistake.reason, /acceptance command exited 1/u);
+  assert.match(reasons.blocked.reason, /blocked: no credentials/u);
+  assert.ok(Object.values(reasons).every(row => row.outcome === 'failed' && row.taskStatus === 'failed'));
+  assert.equal(git(repo, 'rev-parse', INTEGRATION), git(repo, 'rev-parse', 'main'), 'nothing unverified was merged');
+});
+
+test('failures are retried, then replanned, then the supervisor stops', async t => {
+  const { open } = fixture(t, { budgets: { maxAttempts: 2, maxReplans: 1 } });
+  const engine = await open();
+  const bad = taskOf('T1', { description: 'MODE_WRONG' });
+  await engine.writePlan({ goal: 'g', tasks: [bad] });
+  const attempt = async () => { await engine.dispatch(); return (await engine.collect()).settled[0]; };
+
+  assert.equal((await attempt()).taskStatus, 'pending', 'first failure leaves a retry');
+  const second = await attempt();
+  assert.equal(second.taskStatus, 'failed');
+  assert.deepEqual((await engine.dispatch()).dispatched, [], 'a task without attempts left is not dispatched');
+
+  const replanned = await engine.writePlan({ tasks: [bad] });
+  assert.equal(replanned.budgets.replansUsed, 1);
+  assert.equal(statusOf(replanned, 'T1'), 'pending');
+  await attempt();
+  await attempt();
+  const stopped = await engine.writePlan({ tasks: [bad] });
+  assert.match(stopped.stopped, /rewritten 1 times/u);
+  await assert.rejects(engine.dispatch(), { code: 'STOPPED' });
+  await assert.rejects(engine.writePlan({ tasks: [bad] }), { code: 'STOPPED' });
+
+  const resumed = await engine.resume();
+  assert.equal(resumed.stopped, undefined);
+  assert.equal(statusOf(resumed, 'T1'), 'pending');
+});
+
+test('the dispatch budget stops new workers', async t => {
+  const { open } = fixture(t, { budgets: { maxDispatches: 1 } });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1'), taskOf('T2')] });
+  const result = await engine.dispatch();
+  assert.equal(result.dispatched.length, 1);
+  assert.match(result.skipped[0].reason, /dispatch budget/u);
+  await engine.collect();
+  await assert.rejects(engine.dispatch(), { code: 'STOPPED' });
+});
+
+test('work in flight survives a supervisor restart', async t => {
+  const { repo, open } = fixture(t);
+  await (await open()).writePlan({ goal: 'g', tasks: [taskOf('T1')] });
+  await (await open()).dispatch();
+  const restarted = await open();
+  assert.equal((await restarted.status()).running.length, 1);
+  const collected = await restarted.collect();
+  assert.equal(collected.complete, true);
+  assert.equal(git(repo, 'show', `${INTEGRATION}:T1.txt`), 'done');
+});
+
+test('tasks go only to machines with the required traits, and remote machines need a shared remote', async t => {
+  const machines = [
+    { name: LOCAL, usable: true, slots: 1, cpus: 8, agents: ['fake'], tags: ['macos', 'fake'] },
+    { name: 'gpu-box', usable: true, slots: 1, cpus: 32, agents: ['fake'], tags: ['linux', 'gpu', 'fake'] },
+  ];
+  const { open } = fixture(t, { machines });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('train', { needs: ['gpu'] }), taskOf('a'), taskOf('b')] });
+  const result = await engine.dispatch();
+  assert.deepEqual(result.dispatched.map(row => [row.taskId, row.machine]), [['a', LOCAL]]);
+  const reasons = Object.fromEntries(result.skipped.map(row => [row.taskId, row.reason]));
+  assert.match(reasons.train, /local: lacks gpu/u);
+  assert.match(reasons.train, /gpu-box: the repository has no origin remote and this machine has no ssh address/u);
+  assert.match(reasons.b, /local: busy/u);
+});
+
+test('startup dialogs are answered and a signed-out agent is replaced without using an attempt', async t => {
+  const machines = [{ name: LOCAL, usable: true, slots: 2, cpus: 8, agents: ['fake', 'other'], tags: [] }];
+  const { hc, open } = fixture(t, { machines });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1'), taskOf('T2')] });
+  hc.screens.t1 = ['Sign in with ChatGPT to use Codex'];
+  hc.screens.t2 = ['❯ No, exit\n  Yes, I trust this folder and its repository'];
+  const result = await engine.dispatch();
+  assert.deepEqual(result.dispatched.map(row => [row.taskId, row.agent, row.terminal]), [['T1', 'other', 't2'], ['T2', 'other', 't3']]);
+  assert.deepEqual(hc.pressed, [['t2', 'down', 'enter']]);
+  assert.deepEqual(result.unusableAgents, { 'local/fake': 'is not signed in' });
+  assert.equal(result.tasks[0].attemptsUsed, 1);
+  assert.equal(result.budgets.dispatchesUsed, 2);
+});
+
+test('a worker stopped at a question is left running until it has been stuck too long', async t => {
+  const { hc, open } = fixture(t, { budgets: { blockedMinutes: 5 } });
+  let clock = 1_000_000;
+  const engine = await createEngine({ repo: (await open()).repo, hc, now: () => clock, discover: async () => [
+    { name: LOCAL, usable: true, slots: 1, cpus: 8, agents: ['fake'], tags: [] }],
+  config: { workRoot: join(tmpdir(), 'unused'), startupMs: 0, agents: { fake: ['/bin/sleep', '30', '--'] }, prefer: ['fake'] } });
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1')] });
+  hc.wait = async () => ({ ended: true, reason: 'status', status: 'blocked', exit_code: null });
+  hc.exec = async () => ({ code: 0, stdout: '/tmp/psv-unused-worktree', stderr: '' });
+  hc.start = async () => ({ address: 't1' });
+  await engine.dispatch();
+  assert.deepEqual((await engine.collect()).settled, [], 'a fresh question does not end the attempt');
+  clock += 4 * 60_000;
+  assert.deepEqual((await engine.collect()).settled, []);
+  clock += 2 * 60_000;
+  const settled = (await engine.collect()).settled;
+  assert.equal(settled[0].outcome, 'failed');
+});
+
+test('with a prefer list, workers use only the agents on it', async t => {
+  const { hc, open } = fixture(t, {});
+  const engine = await createEngine({ repo: (await open()).repo, hc, discover: async () => [
+    { name: LOCAL, usable: true, slots: 1, cpus: 8, agents: ['claude', 'pi-bolt'], tags: [] }],
+  config: { workRoot: join(tmpdir(), 'unused'), startupMs: 0, agents: { 'pi-bolt': ['/bin/sleep', '30', '--'] }, prefer: ['pi-bolt'] } });
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1')] });
+  assert.deepEqual((await engine.machines())[0].agents, ['pi-bolt']);
+  const refused = await engine.dispatch({ taskId: 'T1', agent: 'claude' });
+  assert.equal(refused.dispatched.length, 0);
+  assert.match(JSON.stringify(refused.skipped), /not one the operator allows/u);
+});
+
+test('an existing or hand-edited plan.md is continued', async t => {
+  const { repo, open } = fixture(t);
+  writeFileSync(join(repo, 'plan.md'), renderPlan({ goal: 'Existing goal', tasks: [
+    { ...validateTasks([taskOf('T1')])[0], status: 'done' }, { ...validateTasks([taskOf('T2')])[0], status: 'pending' },
+  ] }));
+  const engine = await open();
+  const adopted = await engine.status();
+  assert.equal(adopted.goal, 'Existing goal');
+  assert.deepEqual(adopted.tasks.map(row => [row.id, row.status]), [['T1', 'done'], ['T2', 'pending']]);
+
+  const edited = readFileSync(join(repo, 'plan.md'), 'utf8') + '\n### T3 — Added by hand\n\n- verify: `test -f T3.txt`\n\nCreate T3.txt\n';
+  writeFileSync(join(repo, 'plan.md'), edited);
+  assert.deepEqual((await engine.status()).tasks.map(row => row.id), ['T1', 'T2', 'T3']);
+
+  writeFileSync(join(repo, 'plan.md'), '## Tasks\n\n### broken heading without separator\n');
+  const warned = await engine.status();
+  assert.match(warned.warning, /plan\.md\.rejected/u);
+  assert.ok(existsSync(join(repo, 'plan.md.rejected')));
+  assert.deepEqual(warned.tasks.map(row => row.id), ['T1', 'T2', 'T3'], 'the last good plan stays in force');
+});
+
+test('an idle supervisor is sent back to work until the goal is complete, stopped, or stuck', () => {
+  const base = { goal: 'g', complete: false, running: [], budgets: { dispatchesUsed: 0, replansUsed: 0 },
+    tasks: [{ id: 'T1', status: 'pending', attemptsUsed: 0, ready: true }] };
+  assert.equal(nextNudge({ ...base, goal: '' }, {}), undefined);
+  assert.equal(nextNudge({ ...base, complete: true }, {}), undefined);
+  assert.equal(nextNudge({ ...base, stopped: 'budget' }, {}), undefined);
+  const memory = {};
+  assert.match(nextNudge(base, memory), /dispatch/u);
+  assert.match(nextNudge(base, memory), /dispatch/u);
+  assert.match(nextNudge(base, memory), /dispatch/u);
+  assert.equal(nextNudge(base, memory), undefined, 'three idle rounds without progress end the nudging');
+  const waiting = { ...base, running: [{ taskId: 'T1' }], tasks: [{ id: 'T1', status: 'running', attemptsUsed: 1 }] };
+  for (let round = 0; round < 6; round++) assert.match(nextNudge(waiting, memory), /collect/u);
+});
+
+test('machine probes become tags', () => {
+  const probe = parseProbe('os=darwin\narch=arm64\ncpus=10\nmem_gb=32\ngpu=\nagents= claude pi\ngit=yes\n');
+  assert.deepEqual(probe, { os: 'macos', arch: 'aarch64', cpus: 10, memGb: 32, gpu: '', agents: ['claude', 'pi'], git: true, tools: [], path: '' });
+  assert.equal(parseProbe('path=/a:/b=c\n').path, '/a:/b=c');
+  assert.equal(parseProbe('os=linux\narch=x86_64\ngpu=NVIDIA RTX 4090\ngit=no\n').gpu, 'NVIDIA RTX 4090');
+});
+
+const hcBinary = (() => { try { return execFileSync('/bin/sh', ['-c', 'command -v hc'], { encoding: 'utf8' }).trim(); } catch { return ''; } })();
+
+test('end to end through the installed hc on this machine', { skip: !hcBinary && 'hc is not installed' }, async t => {
+  const { repo, root } = fixture(t);
+  const engine = await createEngine({ repo, hc: createHc({ binary: hcBinary }),
+    discover: async () => [{ name: LOCAL, usable: true, slots: 2, cpus: 8, agents: ['fake'], tags: ['fake'] }],
+    config: { workRoot: join(root, 'work'), startupMs: 200, agents: { fake: [join(root, 'agent.sh')] }, prefer: ['fake'] } });
+  await engine.writePlan({ goal: 'Real terminals', tasks: [taskOf('T1'), taskOf('T2')] });
+  const dispatched = await engine.dispatch();
+  assert.equal(dispatched.dispatched.length, 2);
+  let result;
+  for (let round = 0; round < 5 && !result?.complete; round++) result = await engine.collect({ waitSeconds: 30 });
+  assert.equal(result.complete, true);
+  assert.equal(git(repo, 'show', `${INTEGRATION}:T2.txt`), 'done');
+});

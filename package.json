@@ -2,6 +2,7 @@
   "name": "goal-driven-agent",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": { "node": ">=22" },
+  "bin": { "pi-supervisor": "bin/pi-supervisor" },
   "scripts": { "test": "node --test" }
 }

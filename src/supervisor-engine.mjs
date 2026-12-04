@@ -1,0 +1,521 @@
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { basename, dirname, join, resolve } from 'node:path';
+import { hash, requireThat } from './contract.mjs';
+import { LOCAL } from './hc.mjs';
+import { discoverMachines, KNOWN_AGENTS } from './machines.mjs';
+import { parsePlan, renderPlan, validateTasks } from './plan.mjs';
+
+export const INTEGRATION = 'psv/integration';
+export const DEFAULT_BUDGETS = Object.freeze({
+  maxAttempts: 3,        // per task between replans: one try plus two retries
+  maxReplans: 3,         // consecutive plan rewrites after a failed task, without any task completing
+  maxDispatches: 40,     // total workers started for this goal
+  maxMinutes: 480,       // total time workers have spent running
+  attemptMinutes: 60,    // one worker's time limit
+  verifyMinutes: 15,     // one acceptance command's time limit
+  blockedMinutes: 5,     // how long a worker may sit at a question before the attempt is given up
+});
+// Workers run unattended with every permission check off; the task text is appended as the last argument.
+export const DEFAULT_AGENT_COMMANDS = Object.freeze({
+  claude: ['claude', '--dangerously-skip-permissions'],
+  codex: ['codex', '--dangerously-bypass-approvals-and-sandbox'],
+  pi: ['pi', '--approve'],
+  'pi-bolt': ['pi-bolt', '--approve'],
+  gemini: ['gemini', '--yolo', '--prompt-interactive'],
+  opencode: ['opencode', '--auto', '--prompt'],
+});
+// What an agent can show right after launch instead of starting on its task. A trust or warning dialog is answered,
+// because the operator chose to run workers with every permission; a sign-in screen cannot be answered by anyone here.
+export const STARTUP_SCREENS = Object.freeze([
+  { match: /Yes, I trust this folder/u, keys: ['down', 'enter'] },
+  { match: /Yes, I accept/u, keys: ['down', 'enter'] },
+  { match: /Trust this folder\?[\s\S]*1\. Trust and continue/u, keys: ['enter'] },
+  { match: /Do you trust the (files|contents) in this (folder|directory)/iu, keys: ['enter'] },
+  { match: /Sign in with ChatGPT|Select login method|Please run \/login|Sign in with Google|How would you like to authenticate|No models available/u,
+    fail: 'is not signed in' },
+]);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const identity = ['-c', 'user.name=pi-supervisor', '-c', 'user.email=pi-supervisor@localhost'];
+const shq = value => `'${String(value).replaceAll("'", `'\\''`)}'`;
+const tail = (text, limit = 1500) => (text.length > limit ? '…' + text.slice(-limit) : text).trim();
+
+function command(file, args, { cwd, timeoutMs, env } = {}) {
+  return new Promise(resolve => {
+    execFile(file, args, { cwd, timeout: timeoutMs, env, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+      resolve({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout, stderr,
+        timedOut: Boolean(error?.killed) });
+    });
+  });
+}
+
+// Names this repository's checkouts and copies on every machine.
+export const projectKeyOf = repo => `${basename(repo).toLowerCase().replace(/[^a-z0-9]+/gu, '-').slice(0, 24)}-${hash(repo).slice(0, 8)}`;
+
+// Owns the durable state of one goal in one git repository: the plan, every worker attempt, and the budgets.
+// The supervising model can only reach machines and git through the operations returned here.
+export async function createEngine({ repo, hc, config = {}, now = Date.now, discover = discoverMachines, workspaces }) {
+  const budgets = { ...DEFAULT_BUDGETS, ...config.budgets };
+  // A configured `prefer` list is also the whole set of agents workers may use; without one, any known agent will do.
+  const prefer = config.prefer ?? KNOWN_AGENTS;
+  const allowed = name => !config.prefer || config.prefer.includes(name);
+  const agentCommands = { ...DEFAULT_AGENT_COMMANDS, ...config.agents };
+  // Where worker checkouts live on each machine. The default is expanded by that machine's shell.
+  const startupMs = config.startupMs ?? 4000;
+  const workRoot = config.workRoot ? shq(config.workRoot) : '"$HOME/.pi-supervisor/work"';
+  const directory = join(repo, '.pi-supervisor');
+  const statePath = join(directory, 'state.json');
+  const planPath = join(repo, 'plan.md');
+
+  const git = async (args, options) => command('git', ['-C', repo, ...args], options);
+  const gitOk = async (args, what) => {
+    const result = await git(args);
+    requireThat(result.code === 0, 'GIT_FAILED', `${what}: ${tail(result.stderr || result.stdout, 400)}`);
+    return result.stdout.trim();
+  };
+
+  requireThat((await git(['rev-parse', '--show-toplevel'])).code === 0, 'NOT_A_REPOSITORY',
+    `${repo} is not a git repository. Run pi-supervisor inside the project's git checkout.`);
+  requireThat((await git(['rev-parse', '--verify', '-q', 'HEAD'])).code === 0, 'NO_COMMITS',
+    'The repository needs at least one commit before work can be dispatched.');
+  await mkdir(directory, { recursive: true });
+  const exclude = resolve(repo, await gitOk(['rev-parse', '--git-path', 'info/exclude'], 'locate git exclude file'));
+  const excluded = await readFile(exclude, 'utf8').catch(() => '');
+  if (!excluded.split('\n').includes('.pi-supervisor/')) {
+    await mkdir(dirname(exclude), { recursive: true });
+    await appendFile(exclude, (excluded && !excluded.endsWith('\n') ? '\n' : '') + '.pi-supervisor/\n');
+  }
+  const origin = (await git(['remote', 'get-url', 'origin'])).stdout.trim() || undefined;
+  const projectKey = projectKeyOf(repo);
+
+  let state;
+  try { state = JSON.parse(await readFile(statePath, 'utf8')); } catch (error) {
+    requireThat(error.code === 'ENOENT', 'CORRUPT_STATE', `Cannot read ${statePath}: ${error.message}`);
+    state = { schema: 1, runId: randomBytes(2).toString('hex'), goal: '', tasks: [], attempts: [],
+      counters: { dispatches: 0, replans: 0 }, createdAt: now() };
+  }
+  let warning;
+  let queue = Promise.resolve();
+  const exclusive = operation => {
+    const result = queue.then(operation);
+    queue = result.catch(() => {});
+    return result;
+  };
+
+  const task = id => state.tasks.find(row => row.id === id);
+  const running = () => state.attempts.filter(attempt => attempt.outcome === undefined);
+  const journal = entry => appendFile(join(directory, 'journal.jsonl'), JSON.stringify({ at: now(), ...entry }) + '\n');
+
+  async function save() {
+    const text = renderPlan(state);
+    state.planDigest = hash(text);
+    await writeFile(statePath + '.tmp', JSON.stringify(state, null, 2));
+    await rename(statePath + '.tmp', statePath);
+    await writeFile(planPath + '.tmp', text);
+    await rename(planPath + '.tmp', planPath);
+  }
+
+  // Time counts only while workers run, so a plan picked up days later is not already over budget.
+  const workerMinutes = () => Math.round(state.attempts.reduce((sum, attempt) => sum + (attempt.endedAt ?? now()) - attempt.startedAt, 0) / 60_000);
+
+  function stop(reason) {
+    if (!state.stopped) state.stopped = { reason, at: now() };
+  }
+
+  function checkBudgets() {
+    if (state.counters.dispatches >= budgets.maxDispatches) stop(`dispatch budget of ${budgets.maxDispatches} workers is used up`);
+    if (workerMinutes() > budgets.maxMinutes) stop(`time budget of ${budgets.maxMinutes} worker minutes is used up`);
+  }
+
+  // Applies a new task list. Finished and running tasks are immutable; failed tasks named again get a fresh set of attempts.
+  function applyPlan(goal, tasks, { human }) {
+    const incoming = validateTasks(tasks);
+    const next = [];
+    for (const row of incoming) {
+      const existing = task(row.id);
+      if (existing && ['done', 'running'].includes(existing.status)) next.push(existing);
+      else next.push({ ...row, status: 'pending', attemptsUsed: existing?.status === 'failed' ? 0 : existing?.attemptsUsed ?? 0,
+        ...(existing?.note && existing.status !== 'failed' ? { note: existing.note } : {}) });
+    }
+    for (const existing of state.tasks) {
+      if (['done', 'running'].includes(existing.status) && !next.includes(existing)) next.push(existing);
+    }
+    validateTasks(next);
+    if (!human && state.tasks.some(row => row.status === 'failed')) {
+      state.counters.replans++;
+      if (state.counters.replans > budgets.maxReplans) {
+        stop(`the plan was rewritten ${budgets.maxReplans} times after failures without any task completing`);
+      }
+    }
+    state.tasks = next;
+    if (goal !== undefined) {
+      requireThat(typeof goal === 'string' && goal.trim() && goal.length <= 8000, 'INVALID_PLAN', 'The goal must be non-empty text');
+      state.goal = goal.trim();
+    }
+    requireThat(state.goal, 'INVALID_PLAN', 'The first plan must state the goal');
+  }
+
+  // Picks up a plan.md that already existed, or one edited by hand since the engine last wrote it.
+  async function adoptPlanFile() {
+    let text;
+    try { text = await readFile(planPath, 'utf8'); } catch { return; }
+    if (hash(text) === state.planDigest) return;
+    try {
+      const parsed = parsePlan(text);
+      requireThat(parsed.tasks.length, 'INVALID_PLAN', 'plan.md has no tasks');
+      const fresh = state.tasks.length === 0;
+      applyPlan(parsed.goal || state.goal || undefined, parsed.tasks, { human: true });
+      if (fresh) {
+        // A hand-written plan may already mark work as finished.
+        for (const row of parsed.tasks) if (row.status === 'done') task(row.id).status = 'done';
+      }
+      warning = undefined;
+      await journal({ type: 'plan_adopted', tasks: state.tasks.length });
+      await save();
+    } catch (error) {
+      await writeFile(planPath + '.rejected', text);
+      warning = `plan.md was edited but could not be read (${error.message}). Your version is saved as plan.md.rejected.`;
+      if (state.goal) await save();
+    }
+  }
+
+  async function ensureIntegration() {
+    if ((await git(['rev-parse', '--verify', '-q', `refs/heads/${INTEGRATION}`])).code !== 0) {
+      const remote = origin && (await git(['fetch', '-q', 'origin', `+refs/heads/${INTEGRATION}:refs/remotes/origin/${INTEGRATION}`])).code === 0;
+      await gitOk(['branch', INTEGRATION, remote ? `origin/${INTEGRATION}` : 'HEAD'], 'create integration branch');
+    }
+    if (origin) await gitOk(['push', '-q', 'origin', `refs/heads/${INTEGRATION}:refs/heads/${INTEGRATION}`], 'publish integration branch');
+  }
+
+  // How a machine and the supervisor each reach the repository. Without a shared origin, a machine reached over ssh
+  // gets its own bare copy, which the supervisor pushes to and fetches from.
+  function route(machine) {
+    if (origin) return { worker: shq(machine.hub ?? origin), supervisor: origin };
+    if (machine.name === LOCAL) return { worker: shq(repo) };
+    if (!machine.target) return { reason: 'the repository has no origin remote and this machine has no ssh address to copy it to' };
+    const copy = `.pi-supervisor/hub/${projectKey}.git`;
+    return { worker: `"$HOME"/${shq(copy)}`, supervisor: `ssh://${machine.target}/~/${copy}`, create: true };
+  }
+
+  const ready = row => row.status === 'pending' && row.depends.every(id => task(id)?.status === 'done');
+
+  function chooseMachine(row, machines, wanted, wantedAgent) {
+    const load = name => running().filter(attempt => attempt.machine === name).length;
+    const reasons = [];
+    const candidates = [];
+    for (const machine of machines) {
+      if (wanted && machine.name !== wanted) continue;
+      const fail = reason => reasons.push(`${machine.name}: ${reason}`);
+      if (!machine.usable) { fail(machine.reason); continue; }
+      if (route(machine).reason) { fail(route(machine).reason); continue; }
+      const missing = row.needs.filter(need => !machine.tags.includes(need));
+      if (missing.length) { fail(`lacks ${missing.join(', ')}`); continue; }
+      if (load(machine.name) >= machine.slots) { fail('busy'); continue; }
+      const broken = name => state.unusable?.[`${machine.name}/${name}`];
+      const named = row.agent ?? wantedAgent;
+      const agent = named ?? prefer.find(name => machine.agents.includes(name) && !broken(name));
+      if (agent && !allowed(agent)) { fail(`agent ${agent} is not one the operator allows (${prefer.join(', ')})`); continue; }
+      if (agent && broken(agent)) { fail(`${agent} ${broken(agent)}`); continue; }
+      if (!agent || (KNOWN_AGENTS.includes(agent) && !config.agents?.[agent] && !machine.agents.includes(agent))) {
+        fail(`agent ${named ?? '(any)'} is not installed`); continue;
+      }
+      candidates.push({ machine, agent, load: load(machine.name) });
+    }
+    candidates.sort((a, b) => a.load - b.load || b.machine.cpus - a.machine.cpus);
+    return { choice: candidates[0], reasons };
+  }
+
+  function workerPrompt(row, branch) {
+    const previous = state.attempts.filter(attempt => attempt.taskId === row.id && attempt.outcome === 'failed').at(-1);
+    return [
+      `You are a worker on task ${row.id}: ${row.title}`,
+      '', `Overall goal of the project: ${state.goal}`,
+      '', row.description || '(no further description)',
+      '', 'Rules:',
+      `- Work only inside the current directory. It is a git worktree on branch ${branch}.`,
+      '- Do not start other agents and do not touch other branches.',
+      '- Do not read, search or change anything outside the current directory. If a tool you need is missing, say so in BLOCKED.md instead of hunting for it across the machine.',
+      `- The supervisor will merge your branch and run this acceptance command: ${row.verify}`,
+      '- Run that command yourself before finishing.',
+      `- When finished, commit everything and run: git push origin HEAD:refs/heads/${branch}`,
+      '- If you cannot finish, write the reason to BLOCKED.md, commit it and push the same way. Do not wait for answers; nobody is watching.',
+      ...(previous ? ['', `The previous attempt failed: ${previous.reason}`] : []),
+    ].join('\n');
+  }
+
+  async function startAttempt(row, { machine, agent }) {
+    const number = state.attempts.filter(attempt => attempt.taskId === row.id).length + 1;
+    const slug = row.id.toLowerCase().replace(/[^a-z0-9_-]/gu, '-').slice(0, 18);
+    const branch = `psv/${state.runId}/${row.id}-a${number}`;
+    const { worker: hub, supervisor: fetchFrom, create } = route(machine);
+    if (create) {
+      const made = await hc.exec(machine.name, `[ -d ${hub} ] || git init -q --bare ${hub}`, { timeoutMs: 60_000 });
+      requireThat(made.code === 0, 'SETUP_FAILED', `Could not create the repository copy on ${machine.name}: ${tail(made.stderr || made.stdout, 400)}`);
+    }
+    if (fetchFrom && fetchFrom !== origin) {
+      await gitOk(['push', '-q', fetchFrom, `refs/heads/${INTEGRATION}:refs/heads/${INTEGRATION}`], `copy the integration branch to ${machine.name}`);
+    }
+    const setup = [
+      'set -e', ...(machine.path ? [`PATH=${shq(machine.path)}`, 'export PATH'] : []), `root=${workRoot}/${shq(projectKey)}`, 'mkdir -p "$root/wt"',
+      `[ -d "$root/repo/.git" ] || git clone -q ${hub} "$root/repo"`,
+      'cd "$root/repo"', `git remote set-url origin ${hub}`, 'git fetch -q --prune origin',
+      `wt="$root/wt/"${shq(`${state.runId}-${slug}-a${number}`)}`,
+      // A launch that was abandoned before it counted as an attempt may have left this path behind.
+      'git worktree remove --force "$wt" >/dev/null 2>&1 || true', 'rm -rf "$wt"', 'git worktree prune',
+      `git worktree add -q -B ${shq(branch)} "$wt" ${shq(`origin/${INTEGRATION}`)}`,
+      'printf "%s" "$wt"',
+    ].join('\n');
+    const prepared = await hc.exec(machine.name, setup, { timeoutMs: 300_000 });
+    requireThat(prepared.code === 0 && prepared.stdout.trim().startsWith('/'), 'SETUP_FAILED',
+      `Could not prepare a worktree on ${machine.name}: ${tail(prepared.stderr || prepared.stdout, 400)}`);
+    const worktree = prepared.stdout.trim().split('\n').at(-1);
+    // The worker gets the machine's login PATH so the agent and the project's own tools are found.
+    const argv = [...(machine.path ? ['env', `PATH=${machine.path}`] : []), ...(agentCommands[agent] ?? [agent]), workerPrompt(row, branch)];
+    const started = await hc.start({ machine: machine.name, name: `psv-${state.runId}-${slug}-a${number}`, cwd: worktree, argv,
+      // herdr shows every new agent terminal as a tab in whatever workspace the user has focused; this label keeps
+      // workers out of the user's own workspaces, so they appear only in the task's workspace opened below.
+      labels: { 'psv.project': projectKey, 'psv.task': row.id, 'herdr-native.hidden': '1' } });
+    // Look at the fresh terminal a few times: answer dialogs, and give up at once on a screen nobody can get past.
+    for (let look = 0, clean = 0; look < 6 && clean < 2; look++) {
+      await sleep(startupMs);
+      const screen = await hc.read(started.address, 0).catch(() => '');
+      const rule = STARTUP_SCREENS.find(candidate => candidate.match.test(screen));
+      if (!rule) { clean++; continue; }
+      clean = 0;
+      if (rule.fail) {
+        await hc.kill(started.address);
+        (state.unusable ??= {})[`${machine.name}/${agent}`] = rule.fail;
+        await journal({ type: 'agent_unusable', machine: machine.name, agent, reason: rule.fail });
+        await save();
+        throw Object.assign(new Error(`${agent} on ${machine.name} ${rule.fail}`), { code: 'AGENT_UNUSABLE' });
+      }
+      await hc.keys(started.address, rule.keys).catch(() => {});
+    }
+    const attempt = { taskId: row.id, number, machine: machine.name, agent, branch, worktree, terminal: started.address, startedAt: now(),
+      ...(fetchFrom ? { fetchFrom } : {}) };
+    const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, repo, terminal: started.address }).catch(() => []);
+    if (opened?.length) attempt.workspaces = opened;
+    state.attempts.push(attempt);
+    state.counters.dispatches++;
+    state.startedAt ??= now();
+    row.status = 'running';
+    row.attemptsUsed = (row.attemptsUsed ?? 0) + 1;
+    delete row.note;
+    await journal({ type: 'dispatched', ...attempt });
+    await save();
+    return attempt;
+  }
+
+  // Merges the worker's branch into a scratch checkout of the integration branch and runs the acceptance command there.
+  // Nothing the worker says is trusted: only the pushed commits and the command's exit code count.
+  async function verify(row, attempt) {
+    // Attempts recorded before per-machine copies existed were always fetched from origin.
+    const source = attempt.fetchFrom ?? origin;
+    const ref = source ? `refs/remotes/psv-worker/${attempt.branch}` : `refs/heads/${attempt.branch}`;
+    if (source && (await git(['fetch', '-q', source, `+refs/heads/${attempt.branch}:${ref}`])).code !== 0) {
+      return { ok: false, reason: 'the worker did not push its branch' };
+    }
+    const ahead = await git(['rev-list', '--count', `refs/heads/${INTEGRATION}..${ref}`]);
+    if (ahead.code !== 0 || Number(ahead.stdout.trim()) === 0) return { ok: false, reason: 'the worker pushed no commits' };
+    const scratch = join(directory, 'verify', `${row.id}-a${attempt.number}`);
+    await git(['worktree', 'remove', '--force', scratch]);
+    await rm(scratch, { recursive: true, force: true });
+    await gitOk(['worktree', 'add', '-q', '--detach', scratch, `refs/heads/${INTEGRATION}`], 'create verification checkout');
+    try {
+      const base = await gitOk(['rev-parse', `refs/heads/${INTEGRATION}`], 'read integration branch');
+      const merge = await command('git', ['-C', scratch, ...identity, 'merge', '--no-ff', '--no-edit', '-m',
+        `Merge ${row.id}: ${row.title}`, ref]);
+      if (merge.code !== 0) return { ok: false, reason: `merge conflict with the integration branch: ${tail(merge.stdout + merge.stderr, 600)}` };
+      const blocked = await readFile(join(scratch, 'BLOCKED.md'), 'utf8').catch(() => undefined);
+      if (blocked !== undefined) return { ok: false, reason: `the worker reported it is blocked: ${tail(blocked, 800)}` };
+      // A check that starts a server gets a port nobody else is using, so checks never collide.
+      const port = await new Promise(resolve => {
+        const probe = createServer().listen(0, '127.0.0.1', () => { const { port: free } = probe.address(); probe.close(() => resolve(free)); });
+      });
+      const check = await command('/bin/sh', ['-c', row.verify], { cwd: scratch, timeoutMs: budgets.verifyMinutes * 60_000,
+        env: { ...process.env, PSV_PORT: String(port), PORT: String(port) } });
+      if (check.code !== 0) {
+        return { ok: false, reason: `acceptance command ${check.timedOut ? 'timed out' : `exited ${check.code}`}: ${tail(check.stdout + check.stderr)}` };
+      }
+      const merged = (await command('git', ['-C', scratch, 'rev-parse', 'HEAD'])).stdout.trim();
+      if (origin) {
+        const push = await git(['push', '-q', 'origin', `${merged}:refs/heads/${INTEGRATION}`]);
+        requireThat(push.code === 0, 'GIT_FAILED', `Could not publish the integration branch: ${tail(push.stderr, 400)}`);
+      }
+      await gitOk(['update-ref', `refs/heads/${INTEGRATION}`, merged, base], 'advance integration branch');
+      return { ok: true, commit: merged };
+    } finally {
+      await git(['worktree', 'remove', '--force', scratch]);
+    }
+  }
+
+  async function settle(attempt, early) {
+    const row = task(attempt.taskId);
+    const result = early ?? await verify(row, attempt);
+    if (!result.ok) {
+      const screen = await hc.read(attempt.terminal, 25).catch(() => '');
+      if (screen.trim()) result.reason += `\nLast lines of the worker's terminal:\n${tail(screen, 800)}`;
+    }
+    // The views go first: a herdr pane still attached to a terminal that is killed under it can leave herdr's screen stuck.
+    await workspaces?.close(attempt.workspaces).catch(() => {});
+    await hc.kill(attempt.terminal);
+    attempt.endedAt = now();
+    attempt.outcome = result.ok ? 'done' : 'failed';
+    if (result.ok) {
+      attempt.commit = result.commit;
+      row.status = 'done';
+      state.counters.replans = 0;
+    } else {
+      attempt.reason = result.reason;
+      row.status = row.attemptsUsed >= budgets.maxAttempts ? 'failed' : 'pending';
+      row.note = `attempt ${attempt.number} on ${attempt.machine} failed: ${result.reason.split('\n')[0].slice(0, 200)}`;
+    }
+    await journal({ type: 'settled', taskId: row.id, number: attempt.number, outcome: attempt.outcome, reason: attempt.reason });
+    await save();
+    return { taskId: row.id, attempt: attempt.number, machine: attempt.machine, agent: attempt.agent, outcome: attempt.outcome,
+      ...(result.ok ? {} : { reason: result.reason, taskStatus: row.status }) };
+  }
+
+  function summary() {
+    checkBudgets();
+    const complete = state.tasks.length > 0 && state.tasks.every(row => row.status === 'done');
+    return {
+      goal: state.goal, complete, ...(state.stopped && !complete ? { stopped: state.stopped.reason } : {}),
+      ...(warning ? { warning } : {}),
+      ...(state.unusable && Object.keys(state.unusable).length ? { unusableAgents: state.unusable } : {}),
+      integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
+      tasks: state.tasks.map(row => ({ id: row.id, title: row.title, status: row.status, depends: row.depends, needs: row.needs,
+        ...(row.agent ? { agent: row.agent } : {}), verify: row.verify, attemptsUsed: row.attemptsUsed ?? 0,
+        ...(ready(row) ? { ready: true } : {}), ...(row.note ? { note: row.note } : {}) })),
+      running: running().map(({ taskId, machine, agent, terminal, startedAt }) => ({ taskId, machine, agent, terminal,
+        minutes: Math.round((now() - startedAt) / 60_000) })),
+      budgets: { ...budgets, dispatchesUsed: state.counters.dispatches, replansUsed: state.counters.replans,
+        minutesUsed: workerMinutes() },
+    };
+  }
+
+  await adoptPlanFile();
+
+  return {
+    repo, projectKey,
+    status: () => exclusive(async () => { await adoptPlanFile(); return summary(); }),
+
+    plan: () => exclusive(async () => { await adoptPlanFile(); return { ...summary(), tasks: state.tasks.map(({ attemptsUsed, ...row }) => row) }; }),
+
+    writePlan: ({ goal, tasks }) => exclusive(async () => {
+      await adoptPlanFile();
+      requireThat(!state.stopped, 'STOPPED', `The supervisor has stopped: ${state.stopped?.reason}`);
+      applyPlan(goal, tasks, { human: false });
+      await journal({ type: 'plan_written', goal: state.goal, tasks: state.tasks.map(row => row.id), replans: state.counters.replans });
+      await save();
+      return summary();
+    }),
+
+    machines: ({ refresh = false } = {}) => exclusive(async () => {
+      const machines = await discover({ hc, refresh, now });
+      return machines.map(({ path, ...machine }) => ({ ...machine, agents: (machine.agents ?? []).filter(allowed), running: running().filter(attempt => attempt.machine === machine.name).length,
+        ...(machine.usable && route(machine).reason ? { usable: false, reason: route(machine).reason } : {}) }));
+    }),
+
+    // Starts workers. Without a task ID every ready task is placed on the least busy machine that satisfies its needs.
+    dispatch: ({ taskId, machine, agent } = {}) => exclusive(async () => {
+      await adoptPlanFile();
+      checkBudgets();
+      requireThat(!state.stopped, 'STOPPED', `The supervisor has stopped: ${state.stopped?.reason}`);
+      const rows = taskId === undefined ? state.tasks.filter(ready) : [task(taskId)];
+      requireThat(taskId === undefined || rows[0], 'UNKNOWN_TASK', `No task ${taskId}`);
+      if (taskId !== undefined) requireThat(ready(rows[0]), 'NOT_READY',
+        `${taskId} is ${rows[0].status}${rows[0].status === 'pending' ? ' and waits for ' + rows[0].depends.filter(id => task(id)?.status !== 'done').join(', ') : ''}`);
+      const machines = await discover({ hc, now });
+      await ensureIntegration();
+      const dispatched = [];
+      const skipped = [];
+      for (const row of rows) {
+        checkBudgets();
+        if (state.stopped) { skipped.push({ taskId: row.id, reason: state.stopped.reason }); continue; }
+        // An agent that turns out to be unusable is remembered, so the next choice falls on another agent or machine.
+        for (;;) {
+          const { choice, reasons } = chooseMachine(row, machines, machine, agent);
+          if (!choice) { skipped.push({ taskId: row.id, reason: reasons.join('; ') || `no machine named ${machine}` }); break; }
+          try {
+            const attempt = await startAttempt(row, choice);
+            dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, terminal: attempt.terminal, branch: attempt.branch });
+            break;
+          } catch (error) {
+            if (error.code === 'AGENT_UNUSABLE') continue;
+            skipped.push({ taskId: row.id, reason: error.message });
+            break;
+          }
+        }
+      }
+      await save();
+      return { dispatched, skipped, ...summary() };
+    }),
+
+    // Waits for any running worker to stop, then verifies what it pushed. Returns at once when nothing is running.
+    collect: ({ waitSeconds = 170 } = {}) => exclusive(async () => {
+      await adoptPlanFile();
+      const seconds = Math.min(Math.max(Math.trunc(waitSeconds) || 0, 1), 600);
+      const open = running();
+      const settled = [];
+      if (open.length) {
+        const overdue = open.filter(attempt => now() - attempt.startedAt > budgets.attemptMinutes * 60_000);
+        const ended = new Set(overdue);
+        const blocked = new Set();
+        if (!overdue.length) {
+          const abort = new AbortController();
+          let finished = false;
+          const waits = open.map(attempt => hc.wait(attempt.terminal, seconds, abort.signal).then(
+            result => {
+              if (finished || result.reason === 'timeout') return;
+              // A worker stopped at a question has not finished. Agents time such prompts out themselves, so it is
+              // left alone for a while and only counted as ended if it stays stuck.
+              if (result.status === 'blocked' && result.exit_code == null) {
+                attempt.blockedSince ??= now();
+                if (now() - attempt.blockedSince < budgets.blockedMinutes * 60_000) { blocked.add(attempt); return; }
+              } else {
+                delete attempt.blockedSince;
+              }
+              ended.add(attempt);
+            },
+            // A terminal that can no longer be waited on has ended; its branch decides the outcome.
+            error => {
+              if (finished) return;
+              if (error.code !== 'HC_ERROR') throw error;
+              ended.add(attempt);
+            }));
+          try {
+            await Promise.race(waits);
+            await new Promise(resolve => setTimeout(resolve, 200));
+          } finally {
+            finished = true;
+            abort.abort();
+            await Promise.allSettled(waits);
+          }
+          // A blocked terminal answers a wait at once; pause so the caller does not spin while it sorts itself out.
+          if (!ended.size && blocked.size) await sleep(Math.min(seconds, 20) * 1000 * (startupMs ? 1 : 0));
+        }
+        for (const attempt of open) {
+          if (!ended.has(attempt)) continue;
+          settled.push(await settle(attempt, overdue.includes(attempt)
+            ? { ok: false, reason: `no result after ${budgets.attemptMinutes} minutes; the worker was stopped` } : undefined));
+        }
+      }
+      return { settled, ...summary() };
+    }),
+
+    // Operator-only: lifts a stop and starts the budgets again. The model has no tool for this.
+    resume: () => exclusive(async () => {
+      delete state.stopped;
+      delete state.unusable;
+      state.counters = { dispatches: 0, replans: 0 };
+      state.startedAt = undefined;
+      for (const row of state.tasks) if (row.status === 'failed') { row.status = 'pending'; row.attemptsUsed = 0; }
+      await journal({ type: 'resumed' });
+      await save();
+      return summary();
+    }),
+  };
+}

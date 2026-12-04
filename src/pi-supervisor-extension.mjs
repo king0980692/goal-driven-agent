@@ -1,0 +1,121 @@
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createHc } from './hc.mjs';
+import { createWorkspaces } from './herdr-workspace.mjs';
+import { createEngine } from './supervisor-engine.mjs';
+
+const text = { type: 'string' };
+const words = { type: 'array', items: text };
+const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+
+export const supervisorToolNames = ['plan_read', 'plan_write', 'machines', 'dispatch', 'collect'];
+
+export function supervisorTools(engine) {
+  return {
+    plan_read: {
+      description: 'Read the goal, every task with its status, running workers and remaining budgets. Call this first in every session.',
+      parameters: schema({}),
+      run: () => engine.plan(),
+    },
+    plan_write: {
+      description: 'Create or replace the plan (plan.md). Give every task an acceptance command that exits 0 only when the task is done. ' +
+        'Finished and running tasks cannot be changed. Naming a failed task again gives it fresh attempts.',
+      parameters: schema({
+        goal: { ...text, description: 'The goal in the user\'s words. Required for the first plan.' },
+        tasks: { type: 'array', items: schema({
+          id: { ...text, description: 'Short stable ID such as T1 or api-tests' },
+          title: text,
+          description: { ...text, description: 'Everything a worker with no other context needs: files, behaviour, constraints.' },
+          depends: { ...words, description: 'IDs of tasks whose merged result this task builds on' },
+          needs: { ...words, description: 'Machine tags this task requires, e.g. linux, macos, gpu, x86_64, or one of the labels the operator gave a machine' },
+          agent: { ...text, description: 'Optional agent or hc template to use, e.g. claude, codex, pi' },
+          verify: { ...text, description: 'One shell command of at most 1000 characters, run in a clean checkout after merging, e.g. npm ci && npm test && npm run build. $PSV_PORT holds a free port for a check that starts a server.' },
+        }, ['id', 'title', 'description', 'verify']) },
+      }, ['tasks']),
+      run: params => engine.writePlan(params),
+    },
+    machines: {
+      description: 'List this machine and every machine added to hc with OS, CPU, memory, GPU, installed agents, load, and the operator\'s labels and notes saying what each machine is for.',
+      parameters: schema({ refresh: { type: 'boolean', description: 'Probe the machines again instead of using cached traits' } }),
+      run: params => engine.machines(params),
+    },
+    dispatch: {
+      description: 'Start workers. With no arguments, every ready task goes to the least busy machine that satisfies its needs. ' +
+        'Name a task with a machine or agent to place it yourself.',
+      parameters: schema({ taskId: text, machine: text, agent: text }),
+      run: params => engine.dispatch(params),
+    },
+    collect: {
+      description: 'Wait until a running worker stops, then merge its branch into a clean checkout and run the task\'s acceptance command. ' +
+        'Returns the verified outcome of each finished worker. A wait that ends with nothing settled is normal: call it again.',
+      parameters: schema({ waitSeconds: { type: 'integer', description: 'How long to wait, 1 to 600. Default 170.' } }),
+      run: params => engine.collect(params),
+    },
+  };
+}
+
+const progressOf = status => JSON.stringify([status.tasks.map(row => [row.id, row.status, row.attemptsUsed]),
+  status.running.length, status.budgets.dispatchesUsed, status.budgets.replansUsed]);
+
+// Decides whether an idle supervisor should be sent back to work, and with what instruction.
+export function nextNudge(status, memory) {
+  if (!status.goal || status.complete || status.stopped) return undefined;
+  const progress = progressOf(status);
+  memory.idle = progress === memory.progress ? (memory.idle ?? 0) + 1 : 0;
+  memory.progress = progress;
+  // Waiting on workers changes nothing between checks, so only idleness without workers counts as being stuck.
+  if (!status.running.length && memory.idle >= 3) return undefined;
+  if (status.running.length) return 'Workers are still running. Call collect and act on the results.';
+  if (status.tasks.some(row => row.ready)) return 'Tasks are ready. Call dispatch.';
+  if (status.tasks.some(row => row.status === 'failed')) {
+    return 'A task used all its attempts. Read the failure notes and call plan_write with a changed approach, then dispatch.';
+  }
+  return 'The goal is not complete. Call plan_read and continue.';
+}
+
+export default async function (pi) {
+  const repo = process.env.PI_SUPERVISOR_REPO;
+  if (!repo) throw new Error('pi-supervisor extension needs PI_SUPERVISOR_REPO; start it with the pi-supervisor command');
+  const config = await readFile(join(homedir(), '.config', 'pi-supervisor', 'config.json'), 'utf8').then(JSON.parse, () => ({}));
+  // Each task gets its own herdr workspace on the worker's machine; "workspaces": false turns that off.
+  const hc = createHc({ binary: process.env.PI_SUPERVISOR_HC || 'hc' });
+  const engine = await createEngine({ repo, hc, config,
+    workspaces: config.workspaces === false ? undefined : createWorkspaces({ hc }) });
+
+  for (const [name, tool] of Object.entries(supervisorTools(engine))) {
+    pi.registerTool({
+      name, label: name, description: tool.description, parameters: tool.parameters,
+      async execute(_callId, params) {
+        try {
+          const details = await tool.run(params ?? {});
+          return { content: [{ type: 'text', text: JSON.stringify(details) }], details };
+        } catch (error) {
+          // Refusals are data for the model to act on, not crashes.
+          const details = { error: error.code ?? 'ERROR', message: error.message };
+          return { content: [{ type: 'text', text: JSON.stringify(details) }], details, isError: true };
+        }
+      },
+    });
+  }
+
+  const memory = {};
+  pi.on('agent_before_settle', async event => {
+    const nudge = nextNudge(await engine.status(), memory);
+    if (!nudge) return;
+    return { entries: [...event.entries, { type: 'custom_message', customType: 'pi-supervisor', content: nudge, display: true }],
+      continue: true };
+  });
+
+  pi.registerCommand('supervisor', {
+    description: 'Show the plan, running workers and budgets',
+    async handler(_args, ctx) { ctx.ui.notify(JSON.stringify(await engine.status(), null, 2), 'info'); },
+  });
+  pi.registerCommand('supervisor-resume', {
+    description: 'Lift a budget stop, give failed tasks fresh attempts and start the budgets again',
+    async handler(_args, ctx) {
+      memory.idle = 0;
+      ctx.ui.notify(JSON.stringify(await engine.resume(), null, 2), 'info');
+    },
+  });
+}

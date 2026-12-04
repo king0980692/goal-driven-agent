@@ -1,6 +1,66 @@
 # Goal-driven Agent
 
-Goal-driven Agent 以獨立的 Project Service 管理權威 Task Board、任務授權與送達對帳。Pi 透過既有 Pi Supervisor extension 接線，保留原生 Session 與 Resume。正式 MVP 驗收以 Pi 與 Pi Durable 為主，DSH adapter 與既有測試作為歷史成果保留。
+Goal-driven Agent 讓一個 Pi Supervisor 無人值守地完成目標:它撰寫 `plan.md`,透過 herdr-core(`hc`)把任務派到本機與所有已加入的機器,逐一驗收後合併。
+
+## pi-supervisor
+
+需要 Node.js 22 以上、git、[herdr-core](https://releases.herdr.dev/core/install.sh) 與 [Pi](https://pi.dev/install.sh),且 Pi 已登入模型供應商。
+
+```sh
+pi-supervisor machine add <server> --tags gpu,training --notes "專跑訓練"   # 加入機器並標注,可重複
+cd <目標專案的 git repo>
+pi-supervisor "想完成的目標"     # 之後再次執行即接續同一份 plan.md
+pi-supervisor status           # 不啟動 Pi,只印出計畫、執行中的 Worker 與預算
+pi-supervisor reset            # 清除這個資料夾的目標、plan.md 與所有進度(含各機器上的 checkout),重新開始
+```
+
+流程:
+
+1. Supervisor 讀取 repo 與機器清單,寫出 `plan.md`。每個任務帶一條驗收指令。已存在或手動修改過的 `plan.md` 會被接續。
+2. 可開始的任務依 `needs` 配到符合特性的機器。機器特性(OS、架構、CPU、記憶體、GPU、已安裝的 agent 與常用工具如 node、python3、docker)由 `hc exec` 自動探測並快取一天。
+3. 每個 Worker 在該機器的獨立 worktree 與分支 `psv/<run>/<task>-a<n>` 工作,完成後推送分支。
+4. Supervisor 把分支合併到乾淨的 checkout 並執行驗收指令。通過才推進 `psv/integration`;Worker 的自述不算數。你自己的分支不會被更動。
+5. 失敗的任務自動重派,用完次數後由 Supervisor 改寫計畫。達到預算上限即停止,以 `/supervisor-resume` 解除。
+
+每次派工會在 Worker 所在機器的 herdr 以 git worktree 開啟該任務的 workspace,顯示該 Worker 的 terminal;同一專案的任務都歸在一個以專案命名的 workspace 底下,最後一個任務結束時一併關閉。Worker 在其他機器時,這台的 herdr 也會開一個。任務驗收後自動關閉。Worker 的 terminal 帶有 `herdr-native.hidden=1` 標籤,herdr 不會把它加進你原有的 workspace。該機器沒有執行中的 herdr 時略過,也可在 `config.json` 設 `"workspaces": false` 關閉。
+
+在一般資料夾執行時,`pi-supervisor` 會自動 `git init` 並建立一個空的首次 commit(家目錄、`/` 與系統暫存目錄除外)。Worker 只看得到已 commit 的內容,資料夾裡既有但未提交的檔案需要你先自行提交。
+
+repo 有 `origin` 時,所有機器都從 `origin` 取得程式碼並推回分支。沒有 `origin` 時,Supervisor 會透過 SSH 在每台機器的 `~/.pi-supervisor/hub/` 放一份 bare repo 來交換分支。
+
+預設預算:每個任務 3 次嘗試、連續改寫計畫 3 次、總共 40 次派工、Worker 執行時間合計 480 分鐘、單一 Worker 60 分鐘、單次驗收 15 分鐘。
+
+`~/.config/pi-supervisor/config.json`(皆為選填):
+
+```json
+{
+  "agents": { "pi-bolt": ["env", "SSH_CONNECTION=1", "pi-bolt", "--approve", "--model", "openai-codex/gpt-6.2-sol"] },
+  "prefer": ["pi-bolt"],
+  "budgets": { "maxDispatches": 40, "maxMinutes": 480 }
+}
+```
+
+`agents` 覆寫各 agent 的啟動指令,任務內容會附加為最後一個參數。設定了 `prefer` 時,Worker 只會使用清單內的 agent,依序選用;未列出的名稱直接當作程式或 `hc` template 名稱。預設值讓 `claude`、`codex`、`pi`、`pi-bolt`、`gemini`、`opencode` 以關閉所有權限詢問的方式執行,因為無人值守時 agent 不能停下來等人回答。Worker 因此擁有該機器上執行帳號的全部權限。
+
+機器的標注用指令管理,會寫入 `~/.config/pi-supervisor/machines.json`:
+
+```sh
+pi-supervisor machine add <server> --tags a,b | --notes "..." [--name N] [--slots N] [--hub URL] [--no-work]
+pi-supervisor machine set <name> [同上] [--work]     # 修改標注;local 代表這台機器
+pi-supervisor machine ls [--refresh]
+```
+
+`machine add` 必須帶 `--tags` 或 `--notes`,會先執行 `hc machine add`,再記錄標注。直接用 `hc machine add` 加入而沒有標注的機器不會被派工。`--tags` 可被任務的 `needs` 指定,`--notes` 讓 Supervisor 知道這台的用途,`--no-work` 表示這台不接任務(例如只用來跑 Supervisor 的機器:`pi-supervisor machine set local --no-work`)。檔案內容範例:
+
+```json
+{ "gpu-box": { "tags": ["training"], "slots": 2, "notes": "專跑訓練" }, "old-mac": { "disabled": true } }
+```
+
+`hub` 可為個別機器指定不同的 repo 位址,例如存放該 repo 的主機本身:`{ "nas": { "hub": "/srv/git/project.git" } }`。
+
+狀態存於 repo 內的 `.pi-supervisor/`(已自動加入 git exclude):`state.json`、`journal.jsonl` 與 Supervisor 的 Pi Session。
+
+以下各節記錄先前以人工核准為前提的 Project Service 設計,程式與測試仍保留。
 
 ## 目前進度
 
