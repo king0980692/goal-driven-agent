@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +25,7 @@ Machines:
   machine set <name> [same labels] [--work]   relabel a machine; "local" is this one
   machine ls [--refresh]                      every machine with its traits and labels
 
-Settings:  ~/.config/pi-supervisor/config.json    agents, preferred agent order, budgets
+Settings:  ~/.config/pi-supervisor/config.json    the Supervisor's model, agents, preferred agent order, budgets
            ~/.config/pi-supervisor/machines.json  per-machine tags, slots, notes, disabled`);
   process.exit(0);
 }
@@ -171,6 +171,9 @@ mkdirSync(sessions, { recursive: true });
 const resumable = !fresh && existsSync(sessions) && readdirSync(sessions, { recursive: true }).some(name => String(name).endsWith('.jsonl'));
 
 const { supervisorToolNames } = await import(join(source, 'pi-supervisor-extension.mjs'));
+// The Supervisor's own model, e.g. "magpie/codex/gpt-6.2-sol"; without one Pi uses its default. A --model after -- wins.
+const settings = (() => { try { return JSON.parse(readFileSync(join(homedir(), '.config', 'pi-supervisor', 'config.json'), 'utf8')); } catch { return {}; } })();
+const model = typeof settings.model === 'string' && !passthrough.includes('--model') ? ['--model', settings.model] : [];
 const child = spawn('pi', [
   '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-mcp',
   '--extension', join(source, 'pi-supervisor-extension.mjs'),
@@ -178,6 +181,7 @@ const child = spawn('pi', [
   '--append-system-prompt', join(source, 'pi-supervisor-prompt.md'),
   '--session-dir', sessions,
   ...(resumable ? ['--continue'] : []),
+  ...model,
   ...passthrough,
   ...(goal ? [goal] : []),
 ], { cwd: repo, stdio: 'inherit', env: { ...process.env, PI_SUPERVISOR_REPO: repo } });

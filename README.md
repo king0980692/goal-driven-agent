@@ -34,13 +34,14 @@ repo 有 `origin` 時,所有機器都從 `origin` 取得程式碼並推回分支
 
 ```json
 {
-  "agents": { "pi-bolt": ["env", "SSH_CONNECTION=1", "pi-bolt", "--approve", "--model", "openai-codex/gpt-6.2-sol"] },
+  "model": "magpie/codex/gpt-6.2-sol",
+  "agents": { "pi-bolt": ["env", "SSH_CONNECTION=1", "pi-bolt", "--approve", "--model", "magpie/codex/gpt-6.2-sol"] },
   "prefer": ["pi-bolt"],
   "budgets": { "maxDispatches": 40, "maxMinutes": 480 }
 }
 ```
 
-`agents` 覆寫各 agent 的啟動指令,任務內容會附加為最後一個參數。設定了 `prefer` 時,Worker 只會使用清單內的 agent,依序選用;未列出的名稱直接當作程式或 `hc` template 名稱。預設值讓 `claude`、`codex`、`pi`、`pi-bolt`、`gemini`、`opencode` 以關閉所有權限詢問的方式執行,因為無人值守時 agent 不能停下來等人回答。Worker 因此擁有該機器上執行帳號的全部權限。
+`model` 是 Supervisor 本身用的 Pi 模型,未設定時用 Pi 的預設;`pi-supervisor -- --model X` 可單次覆寫。範例中的 `magpie/...` 經由 magpie gateway,一個 Codex 帳號額度用完會自動換下一個。`agents` 覆寫各 agent 的啟動指令,任務內容會附加為最後一個參數。設定了 `prefer` 時,Worker 只會使用清單內的 agent,依序選用;未列出的名稱直接當作程式或 `hc` template 名稱。預設值讓 `claude`、`codex`、`pi`、`pi-bolt`、`gemini`、`opencode` 以關閉所有權限詢問的方式執行,因為無人值守時 agent 不能停下來等人回答。Worker 因此擁有該機器上執行帳號的全部權限。
 
 機器的標注用指令管理,會寫入 `~/.config/pi-supervisor/machines.json`:
 
