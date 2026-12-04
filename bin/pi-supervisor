@@ -124,7 +124,7 @@ if (args[0] === 'reset') {
   console.log(`This removes for ${repo}:
   - the goal, plan.md and progress records (.pi-supervisor/), including the supervisor's conversation
   - ${branches.length} local branch(es) under psv/, including all verified work on psv/integration
-  - ${live.length} running worker(s), and the worker checkouts and repository copies on: ${machines.join(', ')}
+  - ${live.length} running worker(s) and their herdr workspaces, and the worker checkouts and repository copies on: ${machines.join(', ')}
 Your own branches and files are kept. Branches already pushed to origin are not deleted.`);
   if (!args.includes('--yes')) {
     if (!process.stdin.isTTY) fail('pass --yes to confirm');
@@ -134,6 +134,10 @@ Your own branches and files are kept. Branches already pushed to origin are not 
     prompt.close();
     if (answer.trim() !== 'reset') fail('nothing was removed');
   }
+  // Task workspaces in herdr go first: they show the workers' terminals, and a run stopped midway never closed them.
+  const { createWorkspaces } = await import(join(source, 'herdr-workspace.mjs'));
+  const views = createWorkspaces({ hc });
+  for (const attempt of state.attempts) await views.close(attempt.workspaces).catch(() => {});
   for (const attempt of live) await hc.kill(attempt.terminal);
   for (const machine of machines) {
     const cleaned = await hc.exec(machine, `rm -rf "$HOME/.pi-supervisor/work/${key}" "$HOME/.pi-supervisor/hub/${key}.git"`).catch(error => ({ code: 1, stderr: error.message }));
