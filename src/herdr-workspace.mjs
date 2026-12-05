@@ -11,9 +11,8 @@ const runHere = args => new Promise(resolve => {
 // Gives every dispatched task its own herdr workspace showing the worker's terminal. They are views only: opening or
 // closing one never affects the worker, a machine without a running herdr is skipped, and any failure here is ignored.
 //
-// On the worker's machine the task is opened as a worktree of the project's checkout, so herdr groups all of a
-// project's tasks under one workspace named after the project. When the worker runs elsewhere, this machine's herdr
-// also gets a plain workspace for it, because the worktree only exists over there.
+// Only the worker's machine gets one: the task is opened as a worktree of the project's checkout there, so herdr groups
+// all of a project's tasks under one workspace named after the project. The Supervisor's machine gets none.
 export function createWorkspaces({ hc }) {
   // Runs a herdr command on a machine, with that machine's login PATH so herdr and hc are found.
   const herdr = async (machine, args) => {
@@ -48,15 +47,11 @@ export function createWorkspaces({ hc }) {
 
   return {
     // `terminal` is the address as seen from here, e.g. leon/t7; on the worker's own machine it is just t7.
-    async open({ machine, project, label, worktree, repo, terminal }) {
+    async open({ machine, project, label, worktree, terminal }) {
       const local = terminal.replace(/^.*\//u, '');
       const onWorker = await openWorktree(machine, { project, label: `${project}/${label}`, worktree, terminal: machine.name === LOCAL ? terminal : local })
         ?? await openPlain(machine, { label: `${project}/${label}`, cwd: worktree, terminal: machine.name === LOCAL ? terminal : local });
-      const opened = [onWorker];
-      if (machine.name !== LOCAL) {
-        opened.push(await openPlain({ name: LOCAL }, { label: `${project}/${label} @ ${machine.name}`, cwd: repo, terminal }));
-      }
-      return opened.filter(Boolean);
+      return [onWorker].filter(Boolean);
     },
     async close(opened = []) {
       for (const { machine, id, checkout, group } of opened) {

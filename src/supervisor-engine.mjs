@@ -303,7 +303,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }
     const attempt = { taskId: row.id, number, machine: machine.name, agent, branch, worktree, terminal: started.address, startedAt: now(),
       ...(fetchFrom ? { fetchFrom } : {}) };
-    const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, repo, terminal: started.address }).catch(() => []);
+    const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, terminal: started.address }).catch(() => []);
     if (opened?.length) attempt.workspaces = opened;
     state.attempts.push(attempt);
     state.counters.dispatches++;
