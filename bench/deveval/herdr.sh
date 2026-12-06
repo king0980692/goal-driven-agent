@@ -1,5 +1,5 @@
 #!/bin/sh
-# Shows DevEval runs in the herdr of the machine you watch from ($DEVEVAL_VIEW, default leon): one workspace per
+# Shows benchmark runs (DevEval here; other benchmarks link to this script with their own name.sh) in the herdr of the machine you watch from ($DEVEVAL_VIEW, default leon): one workspace per
 # repository, named deveval-<repository>, with one tab of three panes: the supervisor, the evaluation that follows it,
 # and the supervisor's log. The runs themselves stay on this machine; the panes reach them through hc, where this machine
 # is known as $DEVEVAL_SELF (default mac-m1). Several repositories start several runs at once.
@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/name.sh"
 view=${DEVEVAL_VIEW:-leon}
 self=${DEVEVAL_SELF:-mac-m1}
-home=${DEVEVAL_HOME:-$HOME/deveval-bench-eval}
+home=$(bench_home)
 shq() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
 
 # Runs herdr on the viewing machine and prints the field of its JSON result named by a Python expression on `r`.
@@ -33,7 +33,7 @@ there() {
 }
 
 for id in "$@"; do
-  label="deveval-$id"   # the workspace
+  label=$(ws_label "$id")   # the workspace
   name=$(hc_name "$id")   # the supervisor's hc terminal
   if herdr '"\n".join(w["label"] for w in r["workspaces"])' workspace list | grep -qx "$label"; then
     echo "$id: $view already has a workspace $label"; continue
@@ -46,7 +46,7 @@ for id in "$@"; do
   evaluation=$(herdr 'r["pane"]["pane_id"]' pane split "$root" --direction right --ratio 0.42)
   log=$(herdr 'r["pane"]["pane_id"]' pane split "$evaluation" --direction down --ratio 0.6)
   run_in "$root" "PATH=\"\$HOME/.local/bin:\$PATH\"; hc attach $self/$name; exec \"\${SHELL:-sh}\""
-  run_in "$evaluation" "$(there "$name-eval" "DEVEVAL_HOME=$(shq "$home") DEVEVAL_GRADER=$(shq "${DEVEVAL_GRADER:-leon}") $(shq "$here/eval-when-done.sh") $id")"
+  run_in "$evaluation" "$(there "$name-eval" "DEVEVAL_HOME=$(shq "$home") MLEBENCH_HOME=$(shq "$home") DEVEVAL_GRADER=$(shq "${DEVEVAL_GRADER:-leon}") $(shq "$here/eval-when-done.sh") $id")"
   run_in "$log" "$(there "$name-log" "$(shq "$here/../webgen/watch.sh") $(shq "$home/runs/$id")")"
   echo "$id: workspace $label on $view"
 done
