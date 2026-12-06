@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createHc, LOCAL } from '../src/hc.mjs';
 import { parseProbe } from '../src/machines.mjs';
 import { parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
+import { createWorkspaces } from '../src/herdr-workspace.mjs';
 import { nextNudge } from '../src/pi-supervisor-extension.mjs';
 import { createEngine, INTEGRATION } from '../src/supervisor-engine.mjs';
 
@@ -51,7 +52,7 @@ function localHc() {
   };
 }
 
-function fixture(t, { machines, budgets } = {}) {
+function fixture(t, { machines, budgets, workspaces } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'psv-test-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'project');
@@ -65,7 +66,7 @@ function fixture(t, { machines, budgets } = {}) {
   const hc = localHc();
   const local = { name: LOCAL, usable: true, slots: 4, cpus: 8, agents: ['fake'], tags: ['macos', 'fake'] };
   const open = () => createEngine({
-    repo, hc, discover: async () => machines ?? [local],
+    repo, hc, workspaces, discover: async () => machines ?? [local],
     config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets },
   });
   return { root, repo, hc, open };
@@ -299,4 +300,74 @@ test('end to end through the installed hc on this machine', { skip: !hcBinary &&
   for (let round = 0; round < 5 && !result?.complete; round++) result = await engine.collect({ waitSeconds: 30 });
   assert.equal(result.complete, true);
   assert.equal(git(repo, 'show', `${INTEGRATION}:T2.txt`), 'done');
+});
+
+test('the project workspace is sent the plan progress, and a failed send does not hold up dispatching', async t => {
+  const sent = [];
+  const workspaces = {
+    open: async ({ machine }) => [{ machine: { name: machine.name }, id: 'w2', checkout: '/work/p/repo', group: 'w1' }],
+    publish: async (views, text) => {
+      sent.push({ views, text });
+      if (sent.length === 1) throw new Error('machine unreachable');
+    },
+    close: async () => {},
+  };
+  const { open } = fixture(t, { workspaces });
+  const engine = await open();
+  await engine.writePlan({ goal: 'Two files', tasks: [taskOf('T1'), taskOf('T2', { depends: ['T1'] })] });
+  assert.equal(sent.length, 0, 'nothing is shown before a task has a workspace');
+
+  const first = await engine.dispatch();
+  assert.deepEqual(first.dispatched.map(row => row.taskId), ['T1']);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].views[0].checkout, '/work/p/repo');
+  assert.match(sent[0].text, /^project   running   0\/2 tasks done\n/u);
+  assert.match(sent[0].text, /▶ T1    Make T1\n {8}local\/fake a1  since \d\d:\d\d/u);
+  assert.match(sent[0].text, /· T2    Make T2\n {8}waits for T1/u);
+
+  // The queue survives the failed send above.
+  await engine.writePlan({ goal: 'Three files', tasks: [taskOf('T1'), taskOf('T2', { depends: ['T1'] }), taskOf('T3', { depends: ['T1'] })] });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /0\/3 tasks done/u);
+  await engine.collect();
+});
+
+test('the status text is written beside each project checkout once per machine', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'psv-status-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const calls = [];
+  const hc = { exec: (machine, line) => { calls.push(machine); return new Promise(resolve => execFile('/bin/sh', ['-c', line], error => resolve({ code: error ? 1 : 0 }))); } };
+  const checkout = join(root, 'repo');
+  const view = { machine: { name: LOCAL }, id: 'w2', checkout, group: 'w1' };
+  await createWorkspaces({ hc }).publish([view, { ...view, id: 'w3' }], "it's\n▶ T1\n");
+  assert.equal(readFileSync(join(root, 'status.txt'), 'utf8'), "it's\n▶ T1\n");
+  assert.deepEqual(calls, [LOCAL]);
+});
+
+test('the project workspace gets one labelled status pane beside its root shell, through herdr-native when present', async () => {
+  const lines = [];
+  const panes = [{ pane_id: 'w1:p1' }];
+  const reply = result => ({ code: 0, stdout: JSON.stringify({ result }) });
+  const hc = { exec: async (_machine, line) => {
+    lines.push(line);
+    const args = line.slice(line.indexOf(')"') + 3);
+    if (args.startsWith("'worktree' 'open'")) return reply({ root_pane: { pane_id: 'w2:p1', workspace_id: 'w2' } });
+    if (args.startsWith("'worktree' 'list'")) return reply({ source: { source_workspace_id: 'w1' }, worktrees: [] });
+    if (args.startsWith("'pane' 'list'")) return reply({ panes });
+    if (args.startsWith("'pane' 'split'")) { panes.push({ pane_id: 'w1:p2' }); return reply({ pane: { pane_id: 'w1:p2' } }); }
+    if (args.startsWith("'pane' 'rename'")) { panes[1].label = 'psv-status'; return reply({}); }
+    return reply({});
+  } };
+  const views = createWorkspaces({ hc });
+  const open = label => views.open({ machine: { name: 'gx10', path: '/opt/bin' }, project: 'lice', label, worktree: `/w/p/wt/${label}`, terminal: `gx10/t${label}` });
+  await open('a');
+  await open('b');
+  assert.ok(lines.every(line => line.startsWith('PATH=\'/opt/bin\'; export PATH; "$(command -v herdr-native || echo herdr)" ')));
+  const used = prefix => lines.filter(line => line.includes(prefix));
+  assert.equal(used("'pane' 'split' 'w1:p1'").length, 1, 'split once, beside the root pane');
+  assert.equal(used("'pane' 'rename' 'w1:p2' 'psv-status'").length, 1);
+  assert.equal(used("'pane' 'run' 'w1:p2' 'exec sh -c").length, 1);
+  assert.equal(used("'pane' 'run' 'w1:p1'").length, 0, "the root shell is left alone");
 });

@@ -118,10 +118,50 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     await rename(statePath + '.tmp', statePath);
     await writeFile(planPath + '.tmp', text);
     await rename(planPath + '.tmp', planPath);
+    publishStatus();
   }
 
   // Time counts only while workers run, so a plan picked up days later is not already over budget.
   const workerMinutes = () => Math.round(state.attempts.reduce((sum, attempt) => sum + (attempt.endedAt ?? now()) - attempt.startedAt, 0) / 60_000);
+
+  // The project's herdr workspaces show this progress. Publishing is queued and never awaited: a slow or unreachable
+  // machine must not hold up dispatching, and a failure only leaves the view out of date.
+  let statusQueue = Promise.resolve();
+  let lastStatus;
+  function publishStatus() {
+    const views = running().flatMap(attempt => attempt.workspaces ?? []);
+    if (!workspaces?.publish || !views.length) return;
+    const text = renderStatus();
+    if (text === lastStatus) return;
+    lastStatus = text;
+    statusQueue = statusQueue.then(() => workspaces.publish(views, text)).catch(() => {});
+  }
+
+  function renderStatus() {
+    const clock = at => new Date(at).toTimeString().slice(0, 5);
+    const done = state.tasks.filter(row => row.status === 'done').length;
+    const complete = state.tasks.length > 0 && done === state.tasks.length;
+    const phase = complete ? 'complete' : state.stopped ? `stopped: ${state.stopped.reason}` : 'running';
+    const width = Math.max(4, ...state.tasks.map(row => row.id.length));
+    const lines = [
+      `${basename(repo)}   ${phase}   ${done}/${state.tasks.length} tasks done`,
+      `dispatches ${state.counters.dispatches}/${budgets.maxDispatches}   worker minutes ${workerMinutes()}/${budgets.maxMinutes}   updated ${clock(now())}`,
+      '',
+    ];
+    for (const row of state.tasks) {
+      const latest = state.attempts.filter(attempt => attempt.taskId === row.id).at(-1);
+      const where = latest ? `${latest.machine}/${latest.agent} a${latest.number}` : '';
+      const detail = row.status === 'running' ? `${where}  since ${clock(latest.startedAt)}`
+        : row.status === 'done' ? where
+        : row.status === 'pending' && row.depends.some(id => task(id)?.status !== 'done')
+          ? `waits for ${row.depends.filter(id => task(id)?.status !== 'done').join(', ')}`
+          : row.note ?? '';
+      const mark = { done: '✓', running: '▶', failed: '✗' }[row.status] ?? '·';
+      lines.push(`${mark} ${row.id.padEnd(width)}  ${row.title}`);
+      if (detail) lines.push(`  ${' '.repeat(width)}  ${detail}`);
+    }
+    return lines.join('\n') + '\n';
+  }
 
   function stop(reason) {
     if (!state.stopped) state.stopped = { reason, at: now() };
