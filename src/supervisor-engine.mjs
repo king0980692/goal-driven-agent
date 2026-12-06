@@ -173,7 +173,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   }
 
   // Applies a new task list. Finished and running tasks are immutable; failed tasks named again get a fresh set of attempts.
-  function applyPlan(goal, tasks, { human }) {
+  function applyPlan(goal, tasks, { human, spec }) {
     const incoming = validateTasks(tasks);
     const next = [];
     for (const row of incoming) {
@@ -198,6 +198,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       state.goal = goal.trim();
     }
     requireThat(state.goal, 'INVALID_PLAN', 'The first plan must state the goal');
+    if (spec !== undefined) {
+      requireThat(typeof spec === 'string' && spec.length <= 16000, 'INVALID_PLAN', 'The spec must be text of at most 16000 characters');
+      state.spec = spec.trim();
+    }
   }
 
   // Picks up a plan.md that already existed, or one edited by hand since the engine last wrote it.
@@ -209,7 +213,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const parsed = parsePlan(text);
       requireThat(parsed.tasks.length, 'INVALID_PLAN', 'plan.md has no tasks');
       const fresh = state.tasks.length === 0;
-      applyPlan(parsed.goal || state.goal || undefined, parsed.tasks, { human: true });
+      applyPlan(parsed.goal || state.goal || undefined, parsed.tasks, { human: true, spec: parsed.spec });
       if (fresh) {
         // A hand-written plan may already mark work as finished.
         for (const row of parsed.tasks) if (row.status === 'done') task(row.id).status = 'done';
@@ -279,6 +283,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return [
       `You are a worker on task ${row.id}: ${row.title}`,
       '', `Overall goal of the project: ${state.goal}`,
+      ...(state.spec ? ['', 'Project spec, shared by every task (follow it where your task touches it):', state.spec] : []),
       '', row.description || '(no further description)',
       '', 'Rules:',
       `- Work only inside the current directory. It is a git worktree on branch ${branch}.`,
@@ -467,7 +472,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     checkBudgets();
     const complete = state.tasks.length > 0 && state.tasks.every(row => row.status === 'done');
     return {
-      goal: state.goal, complete, ...(state.stopped && !complete ? { stopped: state.stopped.reason } : {}),
+      goal: state.goal, ...(state.spec ? { spec: state.spec } : {}), complete, ...(state.stopped && !complete ? { stopped: state.stopped.reason } : {}),
       ...(warning ? { warning } : {}),
       ...(state.unusable && Object.keys(state.unusable).length ? { unusableAgents: state.unusable } : {}),
       integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
@@ -489,10 +494,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
 
     plan: () => exclusive(async () => { await adoptPlanFile(); return { ...summary(), tasks: state.tasks.map(({ attemptsUsed, ...row }) => row) }; }),
 
-    writePlan: ({ goal, tasks }) => exclusive(async () => {
+    writePlan: ({ goal, spec, tasks }) => exclusive(async () => {
       await adoptPlanFile();
       requireThat(!state.stopped, 'STOPPED', `The supervisor has stopped: ${state.stopped?.reason}`);
-      applyPlan(goal, tasks, { human: false });
+      applyPlan(goal, tasks, { human: false, spec });
       await journal({ type: 'plan_written', goal: state.goal, tasks: state.tasks.map(row => row.id), replans: state.counters.replans });
       await save();
       return summary();

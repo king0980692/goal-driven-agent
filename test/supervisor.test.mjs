@@ -371,3 +371,21 @@ test('the project workspace gets one labelled status pane beside its root shell,
   assert.equal(used("'pane' 'run' 'w1:p2' 'exec sh -c").length, 1);
   assert.equal(used("'pane' 'run' 'w1:p1'").length, 0, "the root shell is left alone");
 });
+
+test('the spec expanding the goal is kept in plan.md, survives a hand edit, and is not lost when a later plan omits it', async t => {
+  const spec = 'Requirements:\n- `tool` with no argument prints the default.\n\nDecisions:\n- Default license: bsd3 (the example "using default options" uses it).';
+  const parsed = parsePlan(renderPlan({ goal: 'Ship it', spec, tasks: validateTasks([taskOf('T1')]) }));
+  assert.equal(parsed.spec, spec);
+  assert.equal(parsed.tasks.length, 1);
+
+  const { repo, open } = fixture(t);
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', spec, tasks: [taskOf('T1')] });
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /## Goal\n\ng\n\n## Spec\n\nRequirements:[\s\S]*\n\n## Tasks/u);
+  await engine.writePlan({ tasks: [taskOf('T1'), taskOf('T2')] });
+  assert.equal((await engine.status()).spec, spec);
+
+  const edited = readFileSync(join(repo, 'plan.md'), 'utf8').replace('Default license: bsd3', 'Default license: mit');
+  writeFileSync(join(repo, 'plan.md'), edited);
+  assert.match((await engine.status()).spec, /Default license: mit/u);
+});

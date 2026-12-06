@@ -23,12 +23,13 @@ export function supervisorTools(engine) {
         'Finished and running tasks cannot be changed. Naming a failed task again gives it fresh attempts.',
       parameters: schema({
         goal: { ...text, description: 'The goal in the user\'s words. Required for the first plan.' },
+        spec: { ...text, description: 'Your expansion of the goal into a complete specification: the user\'s explicit requirements, then every behaviour the goal leaves open with the choice you made and why. Every worker receives it. Required for the first plan; omit it later to keep it.' },
         tasks: { type: 'array', items: schema({
           id: { ...text, description: 'Short stable ID such as T1 or api-tests' },
           title: text,
           description: { ...text, description: 'Everything a worker with no other context needs: files, behaviour, constraints.' },
           depends: { ...words, description: 'IDs of tasks whose merged result this task builds on' },
-          needs: { ...words, description: 'Machine tags this task requires, e.g. linux, macos, gpu, x86_64, or one of the labels the operator gave a machine' },
+          needs: { ...words, description: 'Only what the task cannot be done without, e.g. linux, macos, gpu, x86_64, a tool such as node or uv, or a machine the user asked for. Not a label for a machine\'s general role; leave empty when any machine will do' },
           agent: { ...text, description: 'Optional agent or hc template to use, e.g. claude, codex, pi' },
           verify: { ...text, description: 'One shell command of at most 1000 characters, run in a clean checkout after merging, e.g. npm ci && npm test && npm run build. $PSV_PORT holds a free port for a check that starts a server.' },
         }, ['id', 'title', 'description', 'verify']) },

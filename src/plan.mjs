@@ -59,8 +59,8 @@ export function validateTasks(tasks) {
   return normalized;
 }
 
-export function renderPlan({ goal, tasks }) {
-  const lines = ['# Plan', '', '## Goal', '', goal.trim(), '', '## Tasks', ''];
+export function renderPlan({ goal, spec, tasks }) {
+  const lines = ['# Plan', '', '## Goal', '', goal.trim(), '', ...(spec?.trim() ? ['## Spec', '', spec.trim(), ''] : []), '## Tasks', ''];
   for (const task of tasks) {
     lines.push(`### ${task.id} — ${task.title}`, '', `- status: ${task.status ?? 'pending'}`);
     if (task.depends.length) lines.push(`- depends: ${task.depends.join(', ')}`);
@@ -78,6 +78,8 @@ export function renderPlan({ goal, tasks }) {
 export function parsePlan(text) {
   const goalMatch = /^## Goal[ \t]*\n([\s\S]*?)(?=^## )/mu.exec(text + '\n## ');
   const goal = goalMatch ? goalMatch[1].trim() : '';
+  const specMatch = /^## Spec[ \t]*\n([\s\S]*?)(?=^## )/mu.exec(text + '\n## ');
+  const spec = specMatch ? specMatch[1].trim() : '';
   const tasksAt = text.search(/^## Tasks[ \t]*$/mu);
   const body = tasksAt < 0 ? '' : text.slice(tasksAt);
   const tasks = [];
@@ -102,5 +104,5 @@ export function parsePlan(text) {
       status: STATUSES.includes(fields.status) ? fields.status : 'pending',
     });
   }
-  return { goal, tasks };
+  return { goal, spec, tasks };
 }
