@@ -4,6 +4,8 @@
 set -eu
 id=${1:?usage: start.sh <repository, e.g. lice>}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/name.sh"
+name=$(hc_name "$id")
 home=${DEVEVAL_HOME:-$HOME/deveval-bench-eval}
 [ -d "$home/DevEval" ] || git clone -q --depth 1 https://github.com/open-compass/DevEval.git "$home/DevEval"
 run="$home/runs/$id"
@@ -14,5 +16,5 @@ cd "$run"
 git init -q
 git add -A
 git commit -q --allow-empty -m "files provided by the DevEval task"
-hc run --bg --no-parent --name "deveval-$id" --cwd "$run" -- pi-supervisor "$goal"
-echo "started in $run; watch with: hc attach deveval-$id   or: (cd $run && pi-supervisor status)"
+hc run --bg --no-parent --name "$name" --cwd "$run" -- pi-supervisor "$goal"
+echo "started in $run; watch with: hc attach $name   or: (cd $run && pi-supervisor status)"

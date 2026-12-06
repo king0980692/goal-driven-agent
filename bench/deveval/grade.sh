@@ -13,6 +13,8 @@ cd "$work" && tar -x
     [ ! -f "$f" ] || uv pip install -q --python .venv -r "$f"
   done
 } >.setup.log 2>&1
+# Tests that shell out to `python` (e.g. TextCNN's `python main.py`) must get the virtualenv's, as an activated one would.
+export PATH="$work/.venv/bin:$PATH" VIRTUAL_ENV="$work/.venv"
 for kind in acceptance unit; do
   case $kind in acceptance) dir=$1 ;; unit) dir=$2 ;; esac
   # Files are named explicitly so tests not matching test_*.py (e.g. acceptance_test.py) are still collected.

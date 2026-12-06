@@ -6,6 +6,7 @@
 set -eu
 [ $# -gt 0 ] || { echo "usage: herdr.sh <repository> [more...], e.g. herdr.sh lice readtime" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/name.sh"
 view=${DEVEVAL_VIEW:-leon}
 self=${DEVEVAL_SELF:-mac-m1}
 home=${DEVEVAL_HOME:-$HOME/deveval-bench-eval}
@@ -32,19 +33,20 @@ there() {
 }
 
 for id in "$@"; do
-  label="deveval-$id"
+  label="deveval-$id"   # the workspace
+  name=$(hc_name "$id")   # the supervisor's hc terminal
   if herdr '"\n".join(w["label"] for w in r["workspaces"])' workspace list | grep -qx "$label"; then
     echo "$id: $view already has a workspace $label"; continue
   fi
   # The supervisor lives in an hc terminal on this machine, so it survives the workspace; the pane only shows it.
-  hc get "$label" >/dev/null 2>&1 || "$here/start.sh" "$id"
+  hc get "$name" >/dev/null 2>&1 || "$here/start.sh" "$id"
   # Shown only inside the workspace, not also as a tab of its own.
-  hc label "$label" herdr-native.hidden=1 >/dev/null
+  hc label "$name" herdr-native.hidden=1 >/dev/null
   root=$(herdr 'r["root_pane"]["pane_id"]' workspace create --label "$label" --no-focus)
   evaluation=$(herdr 'r["pane"]["pane_id"]' pane split "$root" --direction right --ratio 0.42)
   log=$(herdr 'r["pane"]["pane_id"]' pane split "$evaluation" --direction down --ratio 0.6)
-  run_in "$root" "PATH=\"\$HOME/.local/bin:\$PATH\"; hc attach $self/$label; exec \"\${SHELL:-sh}\""
-  run_in "$evaluation" "$(there "$label-eval" "DEVEVAL_HOME=$(shq "$home") $(shq "$here/eval-when-done.sh") $id")"
-  run_in "$log" "$(there "$label-log" "$(shq "$here/../webgen/watch.sh") $(shq "$home/runs/$id")")"
+  run_in "$root" "PATH=\"\$HOME/.local/bin:\$PATH\"; hc attach $self/$name; exec \"\${SHELL:-sh}\""
+  run_in "$evaluation" "$(there "$name-eval" "DEVEVAL_HOME=$(shq "$home") DEVEVAL_GRADER=$(shq "${DEVEVAL_GRADER:-leon}") $(shq "$here/eval-when-done.sh") $id")"
+  run_in "$log" "$(there "$name-log" "$(shq "$here/../webgen/watch.sh") $(shq "$home/runs/$id")")"
   echo "$id: workspace $label on $view"
 done
