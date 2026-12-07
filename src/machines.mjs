@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { LOCAL } from './hc.mjs';
 
-export const KNOWN_AGENTS = ['claude', 'codex', 'pi', 'pi-bolt', 'gemini', 'opencode', 'aider', 'amp'];
+export const KNOWN_AGENTS = ['claude', 'codex', 'pi', 'pi-bolt', 'agy', 'gemini', 'opencode', 'aider', 'amp'];
 
 // Prints key=value lines. Works in sh on Linux and macOS without extra tools.
 const probeScript = `

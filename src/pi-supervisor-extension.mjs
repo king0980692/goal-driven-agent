@@ -31,7 +31,7 @@ export function supervisorTools(engine) {
           depends: { ...words, description: 'IDs of tasks whose merged result this task builds on' },
           needs: { ...words, description: 'Only what the task cannot be done without, e.g. linux, macos, gpu, x86_64, a tool such as node or uv, or a machine the user asked for. Not a label for a machine\'s general role; leave empty when any machine will do' },
           agent: { ...text, description: 'Optional agent or hc template to use, e.g. claude, codex, pi' },
-          tier: { type: 'string', enum: ['light', 'standard', 'heavy'], description: 'How demanding the task is; picks the worker model and time limit. light: skeletons, docs, config, small edits. standard (default): a feature or module with its tests. heavy: cross-module design, model training or tuning, hard algorithms. A failed attempt moves the task up one tier by itself.' },
+          tier: { type: 'string', enum: ['lightest', 'light', 'medium', 'tough'], description: 'How demanding the task is; picks the worker agent, model and time limit. lightest: trivial edits, configuration, renaming. light: a skeleton, documentation or a small, well specified change. medium (default, the usual choice): a feature or module with its tests. tough: cross-module design, model training or tuning, hard algorithms or debugging. A failed attempt moves the task up one tier by itself.' },
           verify: { ...text, description: 'One shell command of at most 1000 characters, run in a clean checkout after merging, e.g. npm ci && npm test && npm run build. $PSV_PORT holds a free port for a check that starts a server.' },
         }, ['id', 'title', 'description', 'verify']) },
       }, ['tasks']),

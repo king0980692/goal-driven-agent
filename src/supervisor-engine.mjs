@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { hash, requireThat } from './contract.mjs';
 import { EXEC_MAX_SECONDS, LOCAL } from './hc.mjs';
 import { discoverMachines, KNOWN_AGENTS } from './machines.mjs';
-import { parsePlan, renderPlan, TIERS, validateTasks } from './plan.mjs';
+import { DEFAULT_TIER, parsePlan, renderPlan, TIERS, validateTasks } from './plan.mjs';
 
 export const INTEGRATION = 'psv/integration';
 export const DEFAULT_BUDGETS = Object.freeze({
@@ -18,9 +18,10 @@ export const DEFAULT_BUDGETS = Object.freeze({
   verifyMinutes: 15,     // one acceptance command's time limit
   blockedMinutes: 5,     // how long a worker may sit at a question before the attempt is given up
 });
-// What each tier changes for a worker: its time limit, and the model when config.json names one (tiers.<tier>.model).
-// The standard tier's limit is budgets.attemptMinutes, so a configuration without tiers behaves as before.
-export const DEFAULT_TIER_MINUTES = Object.freeze({ light: 20, heavy: 120 });
+// What each tier changes for a worker, from config.json tiers.<tier>: the agent, the model (passed with --model) and the
+// time limit. Unset, the agent comes from `prefer` and the model from the agent's own command. The medium tier's default
+// limit is budgets.attemptMinutes, so a configuration without tiers behaves as before.
+export const DEFAULT_TIER_MINUTES = Object.freeze({ lightest: 15, light: 30, tough: 120 });
 
 // Puts `--model <model>` into an agent command: replaces one already there, or adds it right after the program, past any
 // leading `env VAR=value` words, so flags that take the task text as their value stay last.
@@ -39,6 +40,7 @@ export const DEFAULT_AGENT_COMMANDS = Object.freeze({
   codex: ['codex', '--dangerously-bypass-approvals-and-sandbox'],
   pi: ['pi', '--approve'],
   'pi-bolt': ['pi-bolt', '--approve'],
+  agy: ['agy', '--dangerously-skip-permissions', '--prompt-interactive'],
   gemini: ['gemini', '--yolo', '--prompt-interactive'],
   opencode: ['opencode', '--auto', '--prompt'],
 });
@@ -49,7 +51,7 @@ export const STARTUP_SCREENS = Object.freeze([
   { match: /Yes, I accept/u, keys: ['down', 'enter'] },
   { match: /Trust this folder\?[\s\S]*1\. Trust and continue/u, keys: ['enter'] },
   { match: /Do you trust the (files|contents) in this (folder|directory)/iu, keys: ['enter'] },
-  { match: /Sign in with ChatGPT|Select login method|Please run \/login|Sign in with Google|How would you like to authenticate|No models available/u,
+  { match: /Sign in with ChatGPT|Select login method|Please run \/login|Sign in with Google|How would you like to authenticate|No models available|paste the authorization code|Please sign in to/iu,
     fail: 'is not signed in' },
   // A spent quota is not permanent: the agent is set aside for an hour instead of for good.
   { match: /usage limit has been reached|hit your usage limit|usage limit reached|rate limit exceeded/iu,
@@ -78,16 +80,17 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   const budgets = { ...DEFAULT_BUDGETS, ...config.budgets };
   // A configured `prefer` list is also the whole set of agents workers may use; without one, any known agent will do.
   const prefer = config.prefer ?? KNOWN_AGENTS;
-  const allowed = name => !config.prefer || config.prefer.includes(name);
+  // Agents the operator named for a tier are allowed as well, even when `prefer` leaves them out.
+  const allowed = name => !config.prefer || config.prefer.includes(name) || TIERS.some(tier => config.tiers?.[tier]?.agent === name);
   const agentCommands = { ...DEFAULT_AGENT_COMMANDS, ...config.agents };
   // Where worker checkouts live on each machine. The default is expanded by that machine's shell.
   const startupMs = config.startupMs ?? 4000;
   const tiers = Object.fromEntries(TIERS.map(name => [name, {
-    attemptMinutes: name === 'standard' ? budgets.attemptMinutes : DEFAULT_TIER_MINUTES[name],
+    attemptMinutes: name === DEFAULT_TIER ? budgets.attemptMinutes : DEFAULT_TIER_MINUTES[name],
     ...config.tiers?.[name],
   }]));
   // The tier the next attempt of a task runs at: the Supervisor's choice, raised by failures, never lowered by a later plan.
-  const tierOf = row => TIERS[Math.min(TIERS.length - 1, Math.max(TIERS.indexOf(row.tier ?? 'standard'), row.floor ?? 0))];
+  const tierOf = row => TIERS[Math.min(TIERS.length - 1, Math.max(TIERS.indexOf(row.tier ?? DEFAULT_TIER), row.floor ?? 0))];
   const limitOf = attempt => attempt.limitMinutes ?? budgets.attemptMinutes;
   const workRoot = config.workRoot ? shq(config.workRoot) : '"$HOME/.pi-supervisor/work"';
   // A worker on a nearly full disk fails partway through (ENOSPC while installing dependencies) and wastes an attempt,
@@ -286,13 +289,6 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       if (route(machine).reason) { fail(route(machine).reason); continue; }
       const missing = row.needs.filter(need => !machine.tags.includes(need));
       if (missing.length) { fail(`lacks ${missing.join(', ')}`); continue; }
-      if (load(machine.name) >= machine.slots) { fail('busy'); continue; }
-      if (state.lowDisk?.[machine.name] && now() >= state.lowDisk[machine.name].until) delete state.lowDisk[machine.name];
-      if (state.lowDisk?.[machine.name]) {
-        const { freeGb, until } = state.lowDisk[machine.name];
-        fail(`only ${freeGb} GB free in its work folder (needs ${minFreeGb}); checked again after ${new Date(until).toTimeString().slice(0, 5)}`);
-        continue;
-      }
       const broken = name => {
         const key = `${machine.name}/${name}`;
         if (state.unusableUntil?.[key] && now() >= state.unusableUntil[key]) { delete state.unusable[key]; delete state.unusableUntil[key]; }
@@ -304,6 +300,14 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       if (agent && broken(agent)) { fail(`${agent} ${broken(agent)}`); continue; }
       if (!agent || (KNOWN_AGENTS.includes(agent) && !config.agents?.[agent] && !machine.agents.includes(agent))) {
         fail(`agent ${named ?? '(any)'} is not installed`); continue;
+      }
+      // Checked after the agent, so 'busy' or short of disk means the machine could run this agent once it has room.
+      if (load(machine.name) >= machine.slots) { fail('busy'); continue; }
+      if (state.lowDisk?.[machine.name] && now() >= state.lowDisk[machine.name].until) delete state.lowDisk[machine.name];
+      if (state.lowDisk?.[machine.name]) {
+        const { freeGb, until } = state.lowDisk[machine.name];
+        fail(`only ${freeGb} GB free in its work folder (needs ${minFreeGb}); checked again after ${new Date(until).toTimeString().slice(0, 5)}`);
+        continue;
       }
       candidates.push({ machine, agent, load: load(machine.name) });
     }
@@ -330,7 +334,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     ].join('\n');
   }
 
-  async function startAttempt(row, { machine, agent }) {
+  async function startAttempt(row, { machine, agent }, tier) {
     const number = state.attempts.filter(attempt => attempt.taskId === row.id).length + 1;
     const slug = row.id.toLowerCase().replace(/[^a-z0-9_-]/gu, '-').slice(0, 18);
     const branch = `psv/${state.runId}/${row.id}-a${number}`;
@@ -367,8 +371,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       `Could not prepare a worktree on ${machine.name}: ${tail(prepared.stderr || prepared.stdout, 400)}`);
     const worktree = prepared.stdout.trim().split('\n').at(-1);
     // The worker gets the machine's login PATH so the agent and the project's own tools are found.
-    const tier = tierOf(row);
-    const { model, attemptMinutes: limitMinutes } = tiers[tier];
+    // The tier's model belongs to the tier's agent; an agent named by the task or the dispatch call keeps its own model.
+    const { model: tierModel, agent: tierAgent, attemptMinutes: limitMinutes } = tiers[tier];
+    const model = !tierAgent || tierAgent === agent ? tierModel : undefined;
     const argv = [...(machine.path ? ['env', `PATH=${machine.path}`] : []), ...withModel(agentCommands[agent] ?? [agent], model), workerPrompt(row, branch)];
     const started = await hc.start({ machine: machine.name, name: `psv-${state.runId}-${slug}-a${number}`, cwd: worktree, argv,
       // herdr shows every new agent terminal as a tab in whatever workspace the user has focused; this label keeps
@@ -505,7 +510,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     } else {
       attempt.reason = result.reason;
       // The next attempt, and any after a replan, runs one tier higher than this one did.
-      row.floor = Math.min(TIERS.length - 1, Math.max(row.floor ?? 0, TIERS.indexOf(attempt.tier ?? 'standard') + 1));
+      row.floor = Math.min(TIERS.length - 1, Math.max(row.floor ?? 0, TIERS.indexOf(attempt.tier ?? DEFAULT_TIER) + 1));
       row.status = row.attemptsUsed >= budgets.maxAttempts ? 'failed' : 'pending';
       row.note = `attempt ${attempt.number} on ${attempt.machine} failed: ${result.reason.split('\n')[0].slice(0, 200)}`;
     }
@@ -525,7 +530,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
       tasks: state.tasks.map(row => ({ id: row.id, title: row.title, status: row.status, depends: row.depends, needs: row.needs,
         ...(row.agent ? { agent: row.agent } : {}), ...(row.tier ? { tier: row.tier } : {}),
-        ...(['pending', 'failed'].includes(row.status) && tierOf(row) !== (row.tier ?? 'standard') ? { nextTier: tierOf(row) } : {}),
+        ...(['pending', 'failed'].includes(row.status) && tierOf(row) !== (row.tier ?? DEFAULT_TIER) ? { nextTier: tierOf(row) } : {}),
         verify: row.verify, attemptsUsed: row.attemptsUsed ?? 0,
         ...(ready(row) ? { ready: true } : {}), ...(row.note ? { note: row.note } : {}) })),
       running: running().map(({ taskId, machine, agent, tier, model, terminal, startedAt }) => ({ taskId, machine, agent, ...(tier ? { tier } : {}), ...(model ? { model } : {}), terminal,
@@ -574,20 +579,31 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       for (const row of rows) {
         checkBudgets();
         if (state.stopped) { skipped.push({ taskId: row.id, reason: state.stopped.reason }); continue; }
-        // An agent that turns out to be unusable is remembered, so the next choice falls on another agent or machine.
-        for (;;) {
-          const { choice, reasons } = chooseMachine(row, machines, machine, agent);
-          if (!choice) { skipped.push({ taskId: row.id, reason: reasons.join('; ') || `no machine named ${machine}` }); break; }
-          try {
-            const attempt = await startAttempt(row, choice);
-            dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, terminal: attempt.terminal, branch: attempt.branch });
-            break;
-          } catch (error) {
-            if (error.code === 'AGENT_UNUSABLE') continue;
-            skipped.push({ taskId: row.id, reason: error.message });
-            break;
+        // The task's tier picks the agent. When no machine can run that tier's agent (not installed, not signed in, out of
+        // quota), the task goes up to the next tier rather than wait. An agent named by the task or the caller is kept.
+        const fixed = row.agent ?? agent;
+        const tried = [];
+        let placed = false;
+        for (const tier of fixed ? [tierOf(row)] : TIERS.slice(TIERS.indexOf(tierOf(row)))) {
+          // An agent that turns out to be unusable is remembered, so the next choice falls on another agent or machine.
+          for (;;) {
+            const { choice, reasons } = chooseMachine(row, machines, machine, fixed ?? tiers[tier].agent);
+            if (!choice) { tried.push(`${tier}: ${reasons.join('; ') || `no machine named ${machine}`}`); break; }
+            try {
+              const attempt = await startAttempt(row, choice, tier);
+              dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, tier: attempt.tier, terminal: attempt.terminal, branch: attempt.branch });
+              placed = true;
+              break;
+            } catch (error) {
+              if (error.code === 'AGENT_UNUSABLE') continue;
+              tried.push(`${tier}: ${error.message}`);
+              break;
+            }
           }
+          // A machine that can run this tier's agent but has no room yet: wait for it rather than spend a stronger tier.
+          if (placed || /: busy\b|GB free/u.test(tried.at(-1) ?? '')) break;
         }
+        if (!placed) skipped.push({ taskId: row.id, reason: tried.join(' | ') });
       }
       await save();
       return { dispatched, skipped, ...summary() };

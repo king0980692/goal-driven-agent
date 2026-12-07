@@ -1,8 +1,10 @@
 import { requireThat } from './contract.mjs';
 
 export const STATUSES = ['pending', 'running', 'done', 'failed'];
-// How demanding a task is. Each tier has its own worker model and time limit; a failed attempt moves the task up one.
-export const TIERS = ['light', 'standard', 'heavy'];
+// How demanding a task is, from least to most. Each tier has its own worker agent, model and time limit; a failed attempt
+// moves the task up one. A task without a tier is DEFAULT_TIER.
+export const TIERS = ['lightest', 'light', 'medium', 'tough'];
+export const DEFAULT_TIER = 'medium';
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
 const list = value => String(value ?? '').split(',').map(item => item.trim()).filter(Boolean);
 const oneLine = (value, label, limit) => {

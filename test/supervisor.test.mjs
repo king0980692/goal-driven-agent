@@ -323,7 +323,7 @@ test('the project workspace is sent the plan progress, and a failed send does no
   assert.equal(sent.length, 1);
   assert.equal(sent[0].views[0].checkout, '/work/p/repo');
   assert.match(sent[0].text, /^project   running   0\/2 tasks done\n/u);
-  assert.match(sent[0].text, /▶ T1    Make T1\n {8}local\/fake a1 standard  since \d\d:\d\d/u);
+  assert.match(sent[0].text, /▶ T1    Make T1\n {8}local\/fake a1 medium  since \d\d:\d\d/u);
   assert.match(sent[0].text, /· T2    Make T2\n {8}waits for T1/u);
 
   // The queue survives the failed send above.
@@ -412,7 +412,7 @@ test('a task runs on its tier\'s model and time limit, and moves up a tier after
   assert.throws(() => validateTasks([taskOf('T1', { tier: 'huge' })]), /Tier of T1/u);
   assert.equal(parsePlan(renderPlan({ goal: 'g', tasks: validateTasks([taskOf('T1', { tier: 'light' })]) })).tasks[0].tier, 'light');
 
-  const { open } = fixture(t, { tiers: { light: { model: 'cheap', attemptMinutes: 7 }, heavy: { model: 'strong' } } });
+  const { open } = fixture(t, { tiers: { light: { model: 'cheap', attemptMinutes: 7 }, tough: { model: 'strong' } } });
   const engine = await open();
   // The worker cannot pass: its acceptance command looks for a file nobody makes.
   await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { tier: 'light', verify: 'test -f never.txt' })] });
@@ -422,13 +422,31 @@ test('a task runs on its tier\'s model and time limit, and moves up a tier after
     tiersRun.push([started.running[0].tier, started.running[0].model ?? null]);
     await engine.collect({ waitSeconds: 30 });
   }
-  assert.deepEqual(tiersRun, [['light', 'cheap'], ['standard', null], ['heavy', 'strong']]);
+  assert.deepEqual(tiersRun, [['light', 'cheap'], ['medium', null], ['tough', 'strong']]);
   const failed = await engine.status();
   assert.equal(statusOf(failed, 'T1'), 'failed');
-  // A replan that asks for light again still gets heavy.
+  // A replan that asks for light again still gets tough.
   const replanned = await engine.writePlan({ tasks: [taskOf('T1', { tier: 'light', verify: 'test -f T1.txt' })] });
-  assert.equal(replanned.tasks[0].nextTier, 'heavy');
+  assert.equal(replanned.tasks[0].nextTier, 'tough');
   const again = await engine.dispatch();
-  assert.equal(again.running[0].tier, 'heavy');
+  assert.equal(again.running[0].tier, 'tough');
+  await engine.collect({ waitSeconds: 30 });
+});
+
+test('each tier runs its own agent, and a tier whose agent no machine has falls up to the next tier', async t => {
+  const { open } = fixture(t, { tiers: {
+    lightest: { agent: 'agy', model: 'tiny' },
+    light: { agent: 'other', model: 'small' },
+    medium: { agent: 'fake', model: 'big' },
+  } });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { tier: 'lightest' }), taskOf('T2', { tier: 'medium' }), taskOf('T3', { tier: 'lightest', agent: 'agy' })] });
+  const started = await engine.dispatch();
+  const byTask = Object.fromEntries(started.dispatched.map(row => [row.taskId, [row.agent, row.tier]]));
+  // 'other' is not installed on the machine but has a command in config.agents, so it can run.
+  assert.deepEqual(byTask, { T1: ['other', 'light'], T2: ['fake', 'medium'] });
+  assert.deepEqual(Object.fromEntries(started.running.map(row => [row.taskId, row.model])), { T1: 'small', T2: 'big' });
+  // A task that names its own agent keeps it and waits instead.
+  assert.match(started.skipped.find(row => row.taskId === 'T3').reason, /agent agy is not installed/u);
   await engine.collect({ waitSeconds: 30 });
 });
