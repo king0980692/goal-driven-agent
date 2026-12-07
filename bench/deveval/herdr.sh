@@ -14,19 +14,28 @@ self=${DEVEVAL_SELF:-mac-m1}
 home=$(bench_home)
 shq() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
 
-# Runs herdr for this machine through the herdr server and prints the field of its JSON result named by a Python
-# expression on `r`.
+# This machine's own herdr, when it runs one (the session the herdr TUI here shows); otherwise the herdr server on
+# $DEVEVAL_SERVER, which shows this machine as the hc machine $DEVEVAL_SELF.
+local_socket=${DEVEVAL_HERDR_SOCKET:-$HOME/.config/herdr-native/herdr.sock}
+local_herdr() { env -u HERDR_PANE_ID -u HERDR_TAB_ID -u HERDR_WORKSPACE_ID HERDR_SOCKET_PATH="$local_socket" "$HOME/.local/bin/herdr-tui" "$@"; }
+if [ -S "$local_socket" ] && local_herdr workspace list 2>/dev/null | grep -q '"result"'; then
+  herdr_raw() { local_herdr "$@"; }
+  where="this machine's herdr"
+else
+  herdr_raw() {
+    line='PATH="$HOME/.local/bin:$PATH"; "$(command -v herdr-native || echo herdr)" --machine '"$(shq "$self")"
+    for arg in "$@"; do line="$line $(shq "$arg")"; done
+    hc exec --on "$server" -- sh -c "$line"
+  }
+  where="herdr on $server"
+fi
+# Runs herdr and prints the field of its JSON result named by a Python expression on `r`.
 herdr() {
   field=$1; shift
-  line='PATH="$HOME/.local/bin:$PATH"; "$(command -v herdr-native || echo herdr)" --machine '"$(shq "$self")"
-  for arg in "$@"; do line="$line $(shq "$arg")"; done
-  hc exec --on "$server" -- sh -c "$line" |
-    python3 -I -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(eval(sys.argv[1]))' "$field"
+  herdr_raw "$@" | python3 -I -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(eval(sys.argv[1]))' "$field"
 }
 # Starts a command in a pane here; herdr prints nothing when it succeeds.
-run_in() {
-  hc exec --on "$server" -- sh -c "PATH=\"\$HOME/.local/bin:\$PATH\"; \"\$(command -v herdr-native || echo herdr)\" --machine $(shq "$self") pane run $(shq "$1") $(shq "$2")"
-}
+run_in() { herdr_raw pane run "$1" "$2" >/dev/null; }
 # A pane command: this machine's PATH, then the line, then a shell that stays.
 here_cmd() { printf 'export PATH=%s; %s; exec "${SHELL:-sh}"' "$(shq "$PATH")" "$1"; }
 
@@ -56,5 +65,5 @@ for id in "$@"; do
   plan=$(herdr 'r["pane"]["pane_id"]' pane split "$root" --direction right --ratio 0.42)
   run_in "$root" "$(here_cmd "hc attach $name")"
   run_in "$plan" "$(here_cmd "$(shq "$here/../plan-view.sh") $(shq "$home/runs/$id/plan.md")")"
-  echo "$id: workspace $label on $self (herdr on $server)"
+  echo "$id: workspace $label on $self ($where)"
 done
