@@ -76,9 +76,36 @@ const FIELD_KEYS = Object.fromEntries(Object.entries(FIELD_NAMES).flatMap(([key,
 const STATUS_KEYS = Object.fromEntries(Object.entries(STATUS_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 const SECTIONS = { goal: '(?:Goal|目標)', spec: '(?:Spec|規格)', tasks: '(?:Tasks|任務)' };
 
+// Groups tasks into stages by dependency depth: stage 1 needs nothing, stage N waits only for earlier stages. Tasks of one
+// stage can run side by side.
+export function stagesOf(tasks) {
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const depth = new Map();
+  const depthOf = id => {
+    if (!depth.has(id)) depth.set(id, 1 + Math.max(0, ...(byId.get(id)?.depends ?? []).filter(dep => byId.has(dep)).map(depthOf)));
+    return depth.get(id);
+  };
+  const stages = [];
+  for (const task of tasks) (stages[depthOf(task.id) - 1] ??= []).push(task);
+  return stages.filter(Boolean);
+}
+
+// One checklist line per stage, ticked when every task in it is done. Written above the goal and recomputed on every
+// write; the parser skips it, so ticking a box by hand changes nothing.
+function stageLines(tasks) {
+  return stagesOf(tasks).map((stage, index) => {
+    const done = stage.filter(task => task.status === 'done').length;
+    const failed = stage.filter(task => task.status === 'failed').length;
+    const what = stage.length === 1 ? `${stage[0].id} ${stage[0].title}` : stage.map(task => task.id).join('、');
+    const counts = stage.length > 1 && done < stage.length ? `${done}/${stage.length} 完成` : '';
+    const extra = [counts, failed ? `${failed} 失敗` : ''].filter(Boolean).join('，');
+    return `[${done === stage.length ? 'x' : ' '}] stage-${index + 1}: ${what}${extra ? `（${extra}）` : ''}`;
+  });
+}
+
 export function renderPlan({ goal, spec, tasks }) {
   const field = (key, value) => `- ${FIELD_NAMES[key]}: ${value}`;
-  const lines = ['# 計畫', '', '## 目標', '', goal.trim(), '', ...(spec?.trim() ? ['## 規格', '', spec.trim(), ''] : []), '## 任務', ''];
+  const lines = ['# 計畫', '', ...stageLines(tasks), '', '## 目標', '', goal.trim(), '', ...(spec?.trim() ? ['## 規格', '', spec.trim(), ''] : []), '## 任務', ''];
   for (const task of tasks) {
     lines.push(`### ${task.id} — ${task.title}`, '', field('status', STATUS_NAMES[task.status ?? 'pending']));
     if (task.depends.length) lines.push(field('depends', task.depends.join(', ')));

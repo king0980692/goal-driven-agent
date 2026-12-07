@@ -509,7 +509,7 @@ test('an agent that quits at start is set aside without using an attempt, and th
 
 test('plan.md is written in Chinese, and an English plan.md is still read', () => {
   const text = renderPlan({ goal: '目標文字', spec: '規格文字', tasks: validateTasks([taskOf('T1', { tier: 'light', depends: [] }), taskOf('T2', { depends: ['T1'], needs: ['gpu'] })]).map((row, index) => ({ ...row, status: index ? 'running' : 'done' })) });
-  assert.match(text, /^# 計畫\n\n## 目標\n\n目標文字\n\n## 規格\n\n規格文字\n\n## 任務\n/u);
+  assert.match(text, /^# 計畫\n\n\[x\] stage-1: T1 Make T1\n\[ \] stage-2: T2 Make T2\n\n## 目標\n\n目標文字\n\n## 規格\n\n規格文字\n\n## 任務\n/u);
   assert.match(text, /### T1 — Make T1\n\n- 狀態: 完成\n- 難度: light\n- 驗收: `test -f T1.txt`/u);
   assert.match(text, /### T2 — Make T2\n\n- 狀態: 執行中\n- 依賴: T1\n- 需要: gpu/u);
   const parsed = parsePlan(text);
@@ -520,4 +520,21 @@ test('plan.md is written in Chinese, and an English plan.md is still read', () =
   assert.deepEqual(parsePlan(english).tasks.map(row => [row.id, row.status, row.tier, row.description]), [['A', 'done', 'tough', 'Text']]);
   // A hand edit may use a full-width colon.
   assert.equal(parsePlan(text.replace('- 難度: light', '- 難度：medium')).tasks[0].tier, 'medium');
+});
+
+test('plan.md starts with a stage checklist built from the dependencies', () => {
+  const rows = validateTasks([
+    taskOf('SETUP'), taskOf('A', { depends: ['SETUP'] }), taskOf('B', { depends: ['SETUP'] }), taskOf('C', { depends: ['SETUP'] }),
+    taskOf('SUBMIT', { depends: ['A', 'B', 'C'] }),
+  ]);
+  const status = { SETUP: 'done', A: 'done', B: 'running', C: 'failed', SUBMIT: 'pending' };
+  const text = renderPlan({ goal: 'g', tasks: rows.map(row => ({ ...row, status: status[row.id] })) });
+  assert.equal(text.split('\n## 目標')[0], [
+    '# 計畫', '',
+    '[x] stage-1: SETUP Make SETUP',
+    '[ ] stage-2: A、B、C（1/3 完成，1 失敗）',
+    '[ ] stage-3: SUBMIT Make SUBMIT', '',
+  ].join('\n'));
+  // The checklist is not read back: the tasks are.
+  assert.deepEqual(parsePlan(text.replace('[ ] stage-3', '[x] stage-3')).tasks.find(row => row.id === 'SUBMIT').status, 'pending');
 });
