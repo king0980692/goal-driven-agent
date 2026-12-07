@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { hash, requireThat } from './contract.mjs';
 import { EXEC_MAX_SECONDS, LOCAL } from './hc.mjs';
 import { discoverMachines, KNOWN_AGENTS } from './machines.mjs';
-import { parsePlan, renderPlan, validateTasks } from './plan.mjs';
+import { parsePlan, renderPlan, TIERS, validateTasks } from './plan.mjs';
 
 export const INTEGRATION = 'psv/integration';
 export const DEFAULT_BUDGETS = Object.freeze({
@@ -18,6 +18,21 @@ export const DEFAULT_BUDGETS = Object.freeze({
   verifyMinutes: 15,     // one acceptance command's time limit
   blockedMinutes: 5,     // how long a worker may sit at a question before the attempt is given up
 });
+// What each tier changes for a worker: its time limit, and the model when config.json names one (tiers.<tier>.model).
+// The standard tier's limit is budgets.attemptMinutes, so a configuration without tiers behaves as before.
+export const DEFAULT_TIER_MINUTES = Object.freeze({ light: 20, heavy: 120 });
+
+// Puts `--model <model>` into an agent command: replaces one already there, or adds it right after the program, past any
+// leading `env VAR=value` words, so flags that take the task text as their value stay last.
+export function withModel(argv, model) {
+  if (!model) return argv;
+  const at = argv.indexOf('--model');
+  if (at >= 0 && at + 1 < argv.length) return argv.map((word, index) => index === at + 1 ? model : word);
+  let program = 0;
+  while (program < argv.length && (argv[program] === 'env' || /^[A-Za-z_][A-Za-z0-9_]*=/u.test(argv[program]))) program++;
+  return [...argv.slice(0, program + 1), '--model', model, ...argv.slice(program + 1)];
+}
+
 // Workers run unattended with every permission check off; the task text is appended as the last argument.
 export const DEFAULT_AGENT_COMMANDS = Object.freeze({
   claude: ['claude', '--dangerously-skip-permissions'],
@@ -67,6 +82,13 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   const agentCommands = { ...DEFAULT_AGENT_COMMANDS, ...config.agents };
   // Where worker checkouts live on each machine. The default is expanded by that machine's shell.
   const startupMs = config.startupMs ?? 4000;
+  const tiers = Object.fromEntries(TIERS.map(name => [name, {
+    attemptMinutes: name === 'standard' ? budgets.attemptMinutes : DEFAULT_TIER_MINUTES[name],
+    ...config.tiers?.[name],
+  }]));
+  // The tier the next attempt of a task runs at: the Supervisor's choice, raised by failures, never lowered by a later plan.
+  const tierOf = row => TIERS[Math.min(TIERS.length - 1, Math.max(TIERS.indexOf(row.tier ?? 'standard'), row.floor ?? 0))];
+  const limitOf = attempt => attempt.limitMinutes ?? budgets.attemptMinutes;
   const workRoot = config.workRoot ? shq(config.workRoot) : '"$HOME/.pi-supervisor/work"';
   // A worker on a nearly full disk fails partway through (ENOSPC while installing dependencies) and wastes an attempt,
   // so a machine with less free space than this in its work folder gets no work until a later check finds enough.
@@ -154,7 +176,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     ];
     for (const row of state.tasks) {
       const latest = state.attempts.filter(attempt => attempt.taskId === row.id).at(-1);
-      const where = latest ? `${latest.machine}/${latest.agent} a${latest.number}` : '';
+      const where = latest ? `${latest.machine}/${latest.agent} a${latest.number}${latest.tier ? ` ${latest.tier}` : ''}` : '';
       const detail = row.status === 'running' ? `${where}  since ${clock(latest.startedAt)}`
         : row.status === 'done' ? where
         : row.status === 'pending' && row.depends.some(id => task(id)?.status !== 'done')
@@ -184,6 +206,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const existing = task(row.id);
       if (existing && ['done', 'running'].includes(existing.status)) next.push(existing);
       else next.push({ ...row, status: 'pending', attemptsUsed: existing?.status === 'failed' ? 0 : existing?.attemptsUsed ?? 0,
+        ...(existing?.floor ? { floor: existing.floor } : {}),
         ...(existing?.note && existing.status !== 'failed' ? { note: existing.note } : {}) });
     }
     for (const existing of state.tasks) {
@@ -344,7 +367,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       `Could not prepare a worktree on ${machine.name}: ${tail(prepared.stderr || prepared.stdout, 400)}`);
     const worktree = prepared.stdout.trim().split('\n').at(-1);
     // The worker gets the machine's login PATH so the agent and the project's own tools are found.
-    const argv = [...(machine.path ? ['env', `PATH=${machine.path}`] : []), ...(agentCommands[agent] ?? [agent]), workerPrompt(row, branch)];
+    const tier = tierOf(row);
+    const { model, attemptMinutes: limitMinutes } = tiers[tier];
+    const argv = [...(machine.path ? ['env', `PATH=${machine.path}`] : []), ...withModel(agentCommands[agent] ?? [agent], model), workerPrompt(row, branch)];
     const started = await hc.start({ machine: machine.name, name: `psv-${state.runId}-${slug}-a${number}`, cwd: worktree, argv,
       // herdr shows every new agent terminal as a tab in whatever workspace the user has focused; this label keeps
       // workers out of the user's own workspaces, so they appear only in the task's workspace opened below.
@@ -366,7 +391,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       }
       await hc.keys(started.address, rule.keys).catch(() => {});
     }
-    const attempt = { taskId: row.id, number, machine: machine.name, agent, branch, worktree, terminal: started.address, startedAt: now(),
+    const attempt = { taskId: row.id, number, machine: machine.name, agent, tier, ...(model ? { model } : {}), limitMinutes, branch, worktree, terminal: started.address, startedAt: now(),
       ...(fetchFrom ? { fetchFrom } : {}) };
     const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, terminal: started.address }).catch(() => []);
     if (opened?.length) attempt.workspaces = opened;
@@ -479,6 +504,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       state.counters.replans = 0;
     } else {
       attempt.reason = result.reason;
+      // The next attempt, and any after a replan, runs one tier higher than this one did.
+      row.floor = Math.min(TIERS.length - 1, Math.max(row.floor ?? 0, TIERS.indexOf(attempt.tier ?? 'standard') + 1));
       row.status = row.attemptsUsed >= budgets.maxAttempts ? 'failed' : 'pending';
       row.note = `attempt ${attempt.number} on ${attempt.machine} failed: ${result.reason.split('\n')[0].slice(0, 200)}`;
     }
@@ -497,9 +524,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       ...(state.unusable && Object.keys(state.unusable).length ? { unusableAgents: state.unusable } : {}),
       integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
       tasks: state.tasks.map(row => ({ id: row.id, title: row.title, status: row.status, depends: row.depends, needs: row.needs,
-        ...(row.agent ? { agent: row.agent } : {}), verify: row.verify, attemptsUsed: row.attemptsUsed ?? 0,
+        ...(row.agent ? { agent: row.agent } : {}), ...(row.tier ? { tier: row.tier } : {}),
+        ...(['pending', 'failed'].includes(row.status) && tierOf(row) !== (row.tier ?? 'standard') ? { nextTier: tierOf(row) } : {}),
+        verify: row.verify, attemptsUsed: row.attemptsUsed ?? 0,
         ...(ready(row) ? { ready: true } : {}), ...(row.note ? { note: row.note } : {}) })),
-      running: running().map(({ taskId, machine, agent, terminal, startedAt }) => ({ taskId, machine, agent, terminal,
+      running: running().map(({ taskId, machine, agent, tier, model, terminal, startedAt }) => ({ taskId, machine, agent, ...(tier ? { tier } : {}), ...(model ? { model } : {}), terminal,
         minutes: Math.round((now() - startedAt) / 60_000) })),
       budgets: { ...budgets, dispatchesUsed: state.counters.dispatches, replansUsed: state.counters.replans,
         minutesUsed: workerMinutes() },
@@ -571,7 +600,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const open = running();
       const settled = [];
       if (open.length) {
-        const overdue = open.filter(attempt => now() - attempt.startedAt > budgets.attemptMinutes * 60_000);
+        const overdue = open.filter(attempt => now() - attempt.startedAt > limitOf(attempt) * 60_000);
         const ended = new Set(overdue);
         const blocked = new Set();
         if (!overdue.length) {
@@ -610,7 +639,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         for (const attempt of open) {
           if (!ended.has(attempt)) continue;
           settled.push(await settle(attempt, overdue.includes(attempt)
-            ? { ok: false, reason: `no result after ${budgets.attemptMinutes} minutes; the worker was stopped` } : undefined));
+            ? { ok: false, reason: `no result after ${limitOf(attempt)} minutes; the worker was stopped` } : undefined));
         }
       }
       return { settled, ...summary() };

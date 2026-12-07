@@ -9,7 +9,7 @@ import { parseProbe } from '../src/machines.mjs';
 import { parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
 import { createWorkspaces } from '../src/herdr-workspace.mjs';
 import { nextNudge } from '../src/pi-supervisor-extension.mjs';
-import { createEngine, INTEGRATION } from '../src/supervisor-engine.mjs';
+import { createEngine, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 
@@ -52,7 +52,7 @@ function localHc() {
   };
 }
 
-function fixture(t, { machines, budgets, workspaces, minFreeGb } = {}) {
+function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'psv-test-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'project');
@@ -67,7 +67,7 @@ function fixture(t, { machines, budgets, workspaces, minFreeGb } = {}) {
   const local = { name: LOCAL, usable: true, slots: 4, cpus: 8, agents: ['fake'], tags: ['macos', 'fake'] };
   const open = () => createEngine({
     repo, hc, workspaces, discover: async () => machines ?? [local],
-    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets, minFreeGb },
+    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets, minFreeGb, tiers },
   });
   return { root, repo, hc, open };
 }
@@ -323,7 +323,7 @@ test('the project workspace is sent the plan progress, and a failed send does no
   assert.equal(sent.length, 1);
   assert.equal(sent[0].views[0].checkout, '/work/p/repo');
   assert.match(sent[0].text, /^project   running   0\/2 tasks done\n/u);
-  assert.match(sent[0].text, /▶ T1    Make T1\n {8}local\/fake a1  since \d\d:\d\d/u);
+  assert.match(sent[0].text, /▶ T1    Make T1\n {8}local\/fake a1 standard  since \d\d:\d\d/u);
   assert.match(sent[0].text, /· T2    Make T2\n {8}waits for T1/u);
 
   // The queue survives the failed send above.
@@ -403,4 +403,32 @@ test('a machine short of disk space gets no worker, and the attempt is not used 
   // Remembered: the next dispatch skips the machine without preparing anything there.
   const second = await engine.dispatch();
   assert.match(second.skipped[0].reason, /checked again after \d\d:\d\d/u);
+});
+
+test('a task runs on its tier\'s model and time limit, and moves up a tier after each failure, even across a replan', async t => {
+  assert.deepEqual(withModel(['env', 'A=1', 'pi-bolt', '--approve', '--model', 'old'], 'new'), ['env', 'A=1', 'pi-bolt', '--approve', '--model', 'new']);
+  assert.deepEqual(withModel(['env', 'A=1', 'opencode', '--auto', '--prompt'], 'm'), ['env', 'A=1', 'opencode', '--model', 'm', '--auto', '--prompt']);
+  assert.deepEqual(withModel(['claude'], undefined), ['claude']);
+  assert.throws(() => validateTasks([taskOf('T1', { tier: 'huge' })]), /Tier of T1/u);
+  assert.equal(parsePlan(renderPlan({ goal: 'g', tasks: validateTasks([taskOf('T1', { tier: 'light' })]) })).tasks[0].tier, 'light');
+
+  const { open } = fixture(t, { tiers: { light: { model: 'cheap', attemptMinutes: 7 }, heavy: { model: 'strong' } } });
+  const engine = await open();
+  // The worker cannot pass: its acceptance command looks for a file nobody makes.
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { tier: 'light', verify: 'test -f never.txt' })] });
+  const tiersRun = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const started = await engine.dispatch();
+    tiersRun.push([started.running[0].tier, started.running[0].model ?? null]);
+    await engine.collect({ waitSeconds: 30 });
+  }
+  assert.deepEqual(tiersRun, [['light', 'cheap'], ['standard', null], ['heavy', 'strong']]);
+  const failed = await engine.status();
+  assert.equal(statusOf(failed, 'T1'), 'failed');
+  // A replan that asks for light again still gets heavy.
+  const replanned = await engine.writePlan({ tasks: [taskOf('T1', { tier: 'light', verify: 'test -f T1.txt' })] });
+  assert.equal(replanned.tasks[0].nextTier, 'heavy');
+  const again = await engine.dispatch();
+  assert.equal(again.running[0].tier, 'heavy');
+  await engine.collect({ waitSeconds: 30 });
 });

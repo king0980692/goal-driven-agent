@@ -1,6 +1,8 @@
 import { requireThat } from './contract.mjs';
 
 export const STATUSES = ['pending', 'running', 'done', 'failed'];
+// How demanding a task is. Each tier has its own worker model and time limit; a failed attempt moves the task up one.
+export const TIERS = ['light', 'standard', 'heavy'];
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
 const list = value => String(value ?? '').split(',').map(item => item.trim()).filter(Boolean);
 const oneLine = (value, label, limit) => {
@@ -29,6 +31,11 @@ export function normalizeTask(task) {
     depends: strings(task.depends, 'depends'),
     needs: strings(task.needs, 'needs').map(item => item.toLowerCase()),
     ...(task.agent ? { agent: oneLine(task.agent, `Agent of ${task.id}`, 64) } : {}),
+    ...(task.tier ? { tier: (() => {
+      const tier = String(task.tier).trim().toLowerCase();
+      requireThat(TIERS.includes(tier), 'INVALID_PLAN', `Tier of ${task.id} must be one of ${TIERS.join(', ')}`);
+      return tier;
+    })() } : {}),
     verify: oneLine(task.verify, `Verify command of ${task.id}`, 1000),
   };
 }
@@ -66,6 +73,7 @@ export function renderPlan({ goal, spec, tasks }) {
     if (task.depends.length) lines.push(`- depends: ${task.depends.join(', ')}`);
     if (task.needs.length) lines.push(`- needs: ${task.needs.join(', ')}`);
     if (task.agent) lines.push(`- agent: ${task.agent}`);
+    if (task.tier) lines.push(`- tier: ${task.tier}`);
     lines.push(`- verify: \`${task.verify}\``);
     if (task.note) lines.push(`- note: ${task.note}`);
     lines.push('');
@@ -100,6 +108,7 @@ export function parsePlan(text) {
       id: header[1], title: header[2].trim(), description,
       depends: list(fields.depends), needs: list(fields.needs),
       ...(fields.agent ? { agent: fields.agent } : {}),
+      ...(fields.tier ? { tier: fields.tier } : {}),
       verify: (fields.verify ?? '').replace(/^`([\s\S]*)`$/u, '$1'),
       status: STATUSES.includes(fields.status) ? fields.status : 'pending',
     });
