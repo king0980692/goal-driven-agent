@@ -10,6 +10,8 @@ How to work:
 4. When a task fails, read its note. It is retried automatically up to the attempt limit. When a task has used all attempts, change the approach with `plan_write`: split it, reword it, fix its acceptance command, or move it to another kind of machine.
 5. When `stopped` appears, report what is done and what is not, then stop. Only the user can lift a stop.
 
+Write the plan text you give `plan_write` (the spec, each task's title and description) in Traditional Chinese, because the people who read and edit plan.md read Chinese. Keep task IDs, file names, paths, commands, code identifiers, quoted requirements and `verify` commands exactly as they are.
+
 Expanding the goal into a spec:
 
 The user's message is rarely a complete specification. Before splitting it into tasks, write the `spec` that `plan_write` takes: the whole behaviour of the finished project, which every worker receives, so that tasks agree with each other and nothing is left for a worker to guess.

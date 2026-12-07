@@ -119,7 +119,7 @@ test('a verified task is merged into the integration branch and the user branch 
   assert.equal(git(repo, 'show', `${INTEGRATION}:T2.txt`), 'done');
   assert.equal(git(repo, 'rev-parse', 'main'), head);
   assert.equal(git(repo, 'status', '--porcelain', '--untracked-files=all'), '?? plan.md');
-  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /### T2 — Make T2\n\n- status: done/u);
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /### T2 — Make T2\n\n- 狀態: 完成/u);
 });
 
 test('a worker that reports nothing, the wrong thing, or a blocker does not complete its task', async t => {
@@ -390,7 +390,7 @@ test('the spec expanding the goal is kept in plan.md, survives a hand edit, and 
   const { repo, open } = fixture(t);
   const engine = await open();
   await engine.writePlan({ goal: 'g', spec, tasks: [taskOf('T1')] });
-  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /## Goal\n\ng\n\n## Spec\n\nRequirements:[\s\S]*\n\n## Tasks/u);
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /## 目標\n\ng\n\n## 規格\n\nRequirements:[\s\S]*\n\n## 任務/u);
   await engine.writePlan({ tasks: [taskOf('T1'), taskOf('T2')] });
   assert.equal((await engine.status()).spec, spec);
 
@@ -505,4 +505,19 @@ test('an agent that quits at start is set aside without using an attempt, and th
   const collected = await engine.collect({ waitSeconds: 30 });
   assert.equal(collected.settled[0].outcome, 'done', collected.settled[0].reason);
   assert.equal((await engine.status()).tasks[0].attemptsUsed, 1);
+});
+
+test('plan.md is written in Chinese, and an English plan.md is still read', () => {
+  const text = renderPlan({ goal: '目標文字', spec: '規格文字', tasks: validateTasks([taskOf('T1', { tier: 'light', depends: [] }), taskOf('T2', { depends: ['T1'], needs: ['gpu'] })]).map((row, index) => ({ ...row, status: index ? 'running' : 'done' })) });
+  assert.match(text, /^# 計畫\n\n## 目標\n\n目標文字\n\n## 規格\n\n規格文字\n\n## 任務\n/u);
+  assert.match(text, /### T1 — Make T1\n\n- 狀態: 完成\n- 難度: light\n- 驗收: `test -f T1.txt`/u);
+  assert.match(text, /### T2 — Make T2\n\n- 狀態: 執行中\n- 依賴: T1\n- 需要: gpu/u);
+  const parsed = parsePlan(text);
+  assert.deepEqual([parsed.goal, parsed.spec], ['目標文字', '規格文字']);
+  assert.deepEqual(parsed.tasks.map(row => [row.id, row.status, row.tier, row.depends, row.needs, row.verify]),
+    [['T1', 'done', 'light', [], [], 'test -f T1.txt'], ['T2', 'running', undefined, ['T1'], ['gpu'], 'test -f T2.txt']]);
+  const english = '# Plan\n\n## Goal\n\ng\n\n## Tasks\n\n### A — Do A\n\n- status: done\n- tier: tough\n- verify: `true`\n\nText\n';
+  assert.deepEqual(parsePlan(english).tasks.map(row => [row.id, row.status, row.tier, row.description]), [['A', 'done', 'tough', 'Text']]);
+  // A hand edit may use a full-width colon.
+  assert.equal(parsePlan(text.replace('- 難度: light', '- 難度：medium')).tasks[0].tier, 'medium');
 });

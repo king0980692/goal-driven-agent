@@ -68,16 +68,25 @@ export function validateTasks(tasks) {
   return normalized;
 }
 
+// plan.md is written in Chinese for the people who read and edit it. The parser also reads the English names that earlier
+// versions wrote, so an older plan.md, or one written by hand in English, is still understood.
+const STATUS_NAMES = { pending: '待辦', running: '執行中', done: '完成', failed: '失敗' };
+const FIELD_NAMES = { status: '狀態', depends: '依賴', needs: '需要', agent: 'agent', tier: '難度', verify: '驗收', note: '備註' };
+const FIELD_KEYS = Object.fromEntries(Object.entries(FIELD_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
+const STATUS_KEYS = Object.fromEntries(Object.entries(STATUS_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
+const SECTIONS = { goal: '(?:Goal|目標)', spec: '(?:Spec|規格)', tasks: '(?:Tasks|任務)' };
+
 export function renderPlan({ goal, spec, tasks }) {
-  const lines = ['# Plan', '', '## Goal', '', goal.trim(), '', ...(spec?.trim() ? ['## Spec', '', spec.trim(), ''] : []), '## Tasks', ''];
+  const field = (key, value) => `- ${FIELD_NAMES[key]}: ${value}`;
+  const lines = ['# 計畫', '', '## 目標', '', goal.trim(), '', ...(spec?.trim() ? ['## 規格', '', spec.trim(), ''] : []), '## 任務', ''];
   for (const task of tasks) {
-    lines.push(`### ${task.id} — ${task.title}`, '', `- status: ${task.status ?? 'pending'}`);
-    if (task.depends.length) lines.push(`- depends: ${task.depends.join(', ')}`);
-    if (task.needs.length) lines.push(`- needs: ${task.needs.join(', ')}`);
-    if (task.agent) lines.push(`- agent: ${task.agent}`);
-    if (task.tier) lines.push(`- tier: ${task.tier}`);
-    lines.push(`- verify: \`${task.verify}\``);
-    if (task.note) lines.push(`- note: ${task.note}`);
+    lines.push(`### ${task.id} — ${task.title}`, '', field('status', STATUS_NAMES[task.status ?? 'pending']));
+    if (task.depends.length) lines.push(field('depends', task.depends.join(', ')));
+    if (task.needs.length) lines.push(field('needs', task.needs.join(', ')));
+    if (task.agent) lines.push(field('agent', task.agent));
+    if (task.tier) lines.push(field('tier', task.tier));
+    lines.push(field('verify', `\`${task.verify}\``));
+    if (task.note) lines.push(field('note', task.note));
     lines.push('');
     if (task.description) lines.push(task.description, '');
   }
@@ -86,24 +95,23 @@ export function renderPlan({ goal, spec, tasks }) {
 
 // Reads a plan.md written by renderPlan or edited by hand. Unknown fields are ignored.
 export function parsePlan(text) {
-  const goalMatch = /^## Goal[ \t]*\n([\s\S]*?)(?=^## )/mu.exec(text + '\n## ');
-  const goal = goalMatch ? goalMatch[1].trim() : '';
-  const specMatch = /^## Spec[ \t]*\n([\s\S]*?)(?=^## )/mu.exec(text + '\n## ');
-  const spec = specMatch ? specMatch[1].trim() : '';
-  const tasksAt = text.search(/^## Tasks[ \t]*$/mu);
+  const section = name => new RegExp(`^## ${SECTIONS[name]}[ \\t]*\\n([\\s\\S]*?)(?=^## )`, 'mu').exec(text + '\n## ')?.[1].trim() ?? '';
+  const goal = section('goal');
+  const spec = section('spec');
+  const tasksAt = text.search(new RegExp(`^## ${SECTIONS.tasks}[ \\t]*$`, 'mu'));
   const body = tasksAt < 0 ? '' : text.slice(tasksAt);
   const tasks = [];
-  for (const section of body.split(/^### /mu).slice(1)) {
-    const [heading, ...rest] = section.split('\n');
+  for (const part of body.split(/^### /mu).slice(1)) {
+    const [heading, ...rest] = part.split('\n');
     const header = /^(\S+)\s*(?:—|–|-|:)\s*(.+)$/u.exec(heading.trim());
     requireThat(header, 'INVALID_PLAN', `Task heading must look like "### ID — Title": ${heading.trim()}`);
     const fields = {};
     let index = 0;
     while (index < rest.length && rest[index].trim() === '') index++;
     for (; index < rest.length; index++) {
-      const field = /^- ([a-z]+):\s*(.*)$/u.exec(rest[index]);
-      if (!field) break;
-      fields[field[1]] = field[2].trim();
+      const found = /^- ([^:：\s]+)\s*[:：]\s*(.*)$/u.exec(rest[index]);
+      if (!found) break;
+      if (FIELD_KEYS[found[1]]) fields[FIELD_KEYS[found[1]]] = found[2].trim();
     }
     const description = rest.slice(index).join('\n').replace(/^## [\s\S]*$/mu, '').trim();
     tasks.push({
@@ -112,7 +120,7 @@ export function parsePlan(text) {
       ...(fields.agent ? { agent: fields.agent } : {}),
       ...(fields.tier ? { tier: fields.tier } : {}),
       verify: (fields.verify ?? '').replace(/^`([\s\S]*)`$/u, '$1'),
-      status: STATUSES.includes(fields.status) ? fields.status : 'pending',
+      status: STATUS_KEYS[fields.status] ?? 'pending',
     });
   }
   return { goal, spec, tasks };
