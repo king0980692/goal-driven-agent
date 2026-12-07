@@ -64,6 +64,9 @@ for id in "$@"; do
   root=$(herdr 'r["root_pane"]["pane_id"]' workspace create --label "$label" --no-focus)
   plan=$(herdr 'r["pane"]["pane_id"]' pane split "$root" --direction right --ratio 0.42)
   run_in "$root" "$(here_cmd "hc attach $name")"
-  run_in "$plan" "$(here_cmd "$(shq "$here/../plan-view.sh") $(shq "$home/runs/$id/plan.md")")"
+  # The Rust viewer (click a task to open its tree); built here on first use, the shell one if that fails.
+  viewer="$here/../plan-view/target/release/plan-view"
+  [ -x "$viewer" ] || (cd "$here/../plan-view" && cargo build --release -q) >/dev/null 2>&1 || viewer="$here/../plan-view.sh"
+  run_in "$plan" "$(here_cmd "$(shq "$viewer") $(shq "$home/runs/$id/plan.md")")"
   echo "$id: workspace $label on $self ($where)"
 done
