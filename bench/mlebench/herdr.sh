@@ -36,7 +36,13 @@ for id in "$@"; do
     echo "$id: $self already has a workspace $label"; continue
   fi
   # The supervisor lives in an hc terminal on this machine, so it survives the workspace; the pane only shows it.
-  hc get "$name" >/dev/null 2>&1 || "$here/start.sh" "$id"
+  # A Supervisor terminal that has finished, or whose run folder was removed (pi-supervisor reset), is left over from an
+  # earlier run: remove it so this one starts fresh instead of showing the old screen.
+  if hc get "$name" 2>/dev/null | grep -q '"state":"live"' && [ -d "$home/runs/$id" ]; then :; else
+    hc kill "$name" >/dev/null 2>&1 || true
+    hc rm "$name" >/dev/null 2>&1 || true
+    "$here/start.sh" "$id"
+  fi
   # Shown only inside the workspace, not also as a tab of its own.
   hc label "$name" herdr-native.hidden=1 >/dev/null
   root=$(herdr 'r["root_pane"]["pane_id"]' workspace create --label "$label" --no-focus)
