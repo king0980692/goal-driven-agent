@@ -16,5 +16,5 @@ cd "$run"
 git init -q
 git add -A
 git commit -q --allow-empty -m "files provided by the DevEval task"
-hc run --bg --no-parent --name "$name" --cwd "$run" -- pi-supervisor "$goal"
+hc run --bg --no-parent --name "$name" --label herdr-native.hidden=1 --cwd "$run" -- pi-supervisor "$goal"
 echo "started in $run; watch with: hc attach $name   or: (cd $run && pi-supervisor status)"
