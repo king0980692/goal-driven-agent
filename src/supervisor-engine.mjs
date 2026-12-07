@@ -68,6 +68,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // Where worker checkouts live on each machine. The default is expanded by that machine's shell.
   const startupMs = config.startupMs ?? 4000;
   const workRoot = config.workRoot ? shq(config.workRoot) : '"$HOME/.pi-supervisor/work"';
+  // A worker on a nearly full disk fails partway through (ENOSPC while installing dependencies) and wastes an attempt,
+  // so a machine with less free space than this in its work folder gets no work until a later check finds enough.
+  const minFreeGb = config.minFreeGb ?? 5;
+  const LOW_DISK_RECHECK_MINUTES = 15;
   const directory = join(repo, '.pi-supervisor');
   const statePath = join(directory, 'state.json');
   const planPath = join(repo, 'plan.md');
@@ -260,6 +264,12 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const missing = row.needs.filter(need => !machine.tags.includes(need));
       if (missing.length) { fail(`lacks ${missing.join(', ')}`); continue; }
       if (load(machine.name) >= machine.slots) { fail('busy'); continue; }
+      if (state.lowDisk?.[machine.name] && now() >= state.lowDisk[machine.name].until) delete state.lowDisk[machine.name];
+      if (state.lowDisk?.[machine.name]) {
+        const { freeGb, until } = state.lowDisk[machine.name];
+        fail(`only ${freeGb} GB free in its work folder (needs ${minFreeGb}); checked again after ${new Date(until).toTimeString().slice(0, 5)}`);
+        continue;
+      }
       const broken = name => {
         const key = `${machine.name}/${name}`;
         if (state.unusableUntil?.[key] && now() >= state.unusableUntil[key]) { delete state.unusable[key]; delete state.unusableUntil[key]; }
@@ -311,6 +321,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }
     const setup = [
       'set -e', ...(machine.path ? [`PATH=${shq(machine.path)}`, 'export PATH'] : []), `root=${workRoot}/${shq(projectKey)}`, 'mkdir -p "$root/wt"',
+      `free=$(df -Pk "$root" | awk 'NR == 2 { print int($4 / 1048576) }')`,
+      `[ "\${free:-0}" -ge ${Number(minFreeGb)} ] || { echo "PSV_LOW_DISK $free"; exit 3; }`,
       `[ -d "$root/repo/.git" ] || git clone -q ${hub} "$root/repo"`,
       'cd "$root/repo"', `git remote set-url origin ${hub}`, 'git fetch -q --prune origin',
       `wt="$root/wt/"${shq(`${state.runId}-${slug}-a${number}`)}`,
@@ -320,6 +332,14 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       'printf "%s" "$wt"',
     ].join('\n');
     const prepared = await hc.exec(machine.name, setup, { timeoutMs: 300_000 });
+    const low = /PSV_LOW_DISK (\d*)/u.exec(prepared.stdout);
+    if (low) {
+      const freeGb = Number(low[1]) || 0;
+      (state.lowDisk ??= {})[machine.name] = { freeGb, until: now() + LOW_DISK_RECHECK_MINUTES * 60_000 };
+      await journal({ type: 'machine_low_disk', machine: machine.name, freeGb, minFreeGb });
+      await save();
+      throw Object.assign(new Error(`${machine.name} has only ${freeGb} GB free in its work folder (needs ${minFreeGb})`), { code: 'AGENT_UNUSABLE' });
+    }
     requireThat(prepared.code === 0 && prepared.stdout.trim().startsWith('/'), 'SETUP_FAILED',
       `Could not prepare a worktree on ${machine.name}: ${tail(prepared.stderr || prepared.stdout, 400)}`);
     const worktree = prepared.stdout.trim().split('\n').at(-1);

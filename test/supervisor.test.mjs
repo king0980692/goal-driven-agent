@@ -52,7 +52,7 @@ function localHc() {
   };
 }
 
-function fixture(t, { machines, budgets, workspaces } = {}) {
+function fixture(t, { machines, budgets, workspaces, minFreeGb } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'psv-test-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'project');
@@ -67,7 +67,7 @@ function fixture(t, { machines, budgets, workspaces } = {}) {
   const local = { name: LOCAL, usable: true, slots: 4, cpus: 8, agents: ['fake'], tags: ['macos', 'fake'] };
   const open = () => createEngine({
     repo, hc, workspaces, discover: async () => machines ?? [local],
-    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets },
+    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets, minFreeGb },
   });
   return { root, repo, hc, open };
 }
@@ -388,4 +388,19 @@ test('the spec expanding the goal is kept in plan.md, survives a hand edit, and 
   const edited = readFileSync(join(repo, 'plan.md'), 'utf8').replace('Default license: bsd3', 'Default license: mit');
   writeFileSync(join(repo, 'plan.md'), edited);
   assert.match((await engine.status()).spec, /Default license: mit/u);
+});
+
+test('a machine short of disk space gets no worker, and the attempt is not used up', async t => {
+  const { open } = fixture(t, { minFreeGb: 1e9 });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1')] });
+  const first = await engine.dispatch();
+  assert.deepEqual(first.dispatched, []);
+  assert.match(first.skipped[0].reason, /local: only \d+ GB free in its work folder \(needs 1000000000\)/u);
+  assert.equal(statusOf(first, 'T1'), 'pending');
+  assert.equal(first.tasks[0].attemptsUsed, 0);
+  assert.equal(first.budgets.dispatchesUsed, 0);
+  // Remembered: the next dispatch skips the machine without preparing anything there.
+  const second = await engine.dispatch();
+  assert.match(second.skipped[0].reason, /checked again after \d\d:\d\d/u);
 });
