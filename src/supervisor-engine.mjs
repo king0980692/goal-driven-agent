@@ -26,12 +26,36 @@ export const DEFAULT_TIER_MINUTES = Object.freeze({ lightest: 15, light: 30, tou
 // Puts `--model <model>` into an agent command: replaces one already there, or adds it right after the program, past any
 // leading `env VAR=value` words, so flags that take the task text as their value stay last.
 export function withModel(argv, model) {
-  if (!model) return argv;
-  const at = argv.indexOf('--model');
-  if (at >= 0 && at + 1 < argv.length) return argv.map((word, index) => index === at + 1 ? model : word);
+  return withFlag(argv, '--model', model);
+}
+
+// Sets `flag value` in an agent command the same way withModel does.
+function withFlag(argv, flag, value) {
+  if (!value) return argv;
+  const at = argv.indexOf(flag);
+  if (at >= 0 && at + 1 < argv.length) return argv.map((word, index) => index === at + 1 ? value : word);
   let program = 0;
   while (program < argv.length && (argv[program] === 'env' || /^[A-Za-z_][A-Za-z0-9_]*=/u.test(argv[program]))) program++;
-  return [...argv.slice(0, program + 1), '--model', model, ...argv.slice(program + 1)];
+  return [...argv.slice(0, program + 1), flag, value, ...argv.slice(program + 1)];
+}
+
+// How each agent is told its thinking level. An agent missing here is started without one: agy takes its level as part of
+// the model name, such as "Gemini 4 Hydrogen (Low)", and refuses --effort for those models.
+export const EFFORT_FLAGS = Object.freeze({
+  claude: level => ['--effort', level],
+  pi: level => ['--thinking', level],
+  'pi-bolt': level => ['--thinking', level],
+  codex: level => ['-c', `model_reasoning_effort="${level}"`],
+});
+
+// Puts the thinking level into an agent command, after the program like withModel.
+export function withEffort(argv, agent, effort) {
+  const flags = effort && EFFORT_FLAGS[agent]?.(effort);
+  if (!flags) return argv;
+  if (flags[0] !== '-c') return withFlag(argv, flags[0], flags[1]);
+  let program = 0;
+  while (program < argv.length && (argv[program] === 'env' || /^[A-Za-z_][A-Za-z0-9_]*=/u.test(argv[program]))) program++;
+  return [...argv.slice(0, program + 1), ...flags, ...argv.slice(program + 1)];
 }
 
 // Workers run unattended with every permission check off; the task text is appended as the last argument.
@@ -89,13 +113,13 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // Where worker checkouts live on each machine. The default is expanded by that machine's shell.
   const startupMs = config.startupMs ?? 4000;
   // A tier offers one or more agent/model choices: tiers.<tier>.choices, or a single tiers.<tier>.agent and .model. A choice
-  // without an agent leaves it to `prefer`; a choice's own attemptMinutes overrides the tier's.
+  // without an agent leaves it to `prefer`; a choice's own attemptMinutes overrides the tier's. `effort` is the thinking level.
   const tiers = Object.fromEntries(TIERS.map(name => {
-    const { choices, agent, model, ...rest } = config.tiers?.[name] ?? {};
+    const { choices, agent, model, effort, ...rest } = config.tiers?.[name] ?? {};
     return [name, {
       attemptMinutes: name === DEFAULT_TIER ? budgets.attemptMinutes : DEFAULT_TIER_MINUTES[name],
       ...rest,
-      choices: choices?.length ? choices.map(({ agent, model, attemptMinutes }) => ({ agent, model, attemptMinutes })) : [{ agent, model }],
+      choices: choices?.length ? choices.map(({ agent, model, effort, attemptMinutes }) => ({ agent, model, effort, attemptMinutes })) : [{ agent, model, effort }],
     }];
   }));
   // The choices of a tier to try for one task. Several choices share the work: the one with the fewest workers running goes
@@ -103,7 +127,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // for it when the tier lists that agent.
   const choicesOf = (tier, fixed) => {
     if (fixed) return [tiers[tier].choices.find(choice => choice.agent === fixed) ?? { agent: fixed }];
-    const using = choice => running().filter(attempt => attempt.tier === tier && attempt.agent === choice.agent && (attempt.model ?? undefined) === choice.model).length;
+    const using = choice => running().filter(attempt => attempt.tier === tier && attempt.agent === choice.agent && attempt.model === choice.model && attempt.effort === choice.effort).length;
     return tiers[tier].choices.map((choice, index) => ({ choice, index, load: using(choice) }))
       .sort((a, b) => a.load - b.load || a.index - b.index).map(entry => entry.choice);
   };
@@ -391,8 +415,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     // The worker gets the machine's login PATH so the agent and the project's own tools are found.
     // The choice's model belongs to the choice's agent; any other agent keeps the model of its own command.
     const limitMinutes = option.attemptMinutes ?? tiers[tier].attemptMinutes;
-    const model = !option.agent || option.agent === agent ? option.model : undefined;
-    const argv = [...(machine.path ? ['env', `PATH=${machine.path}`] : []), ...withModel(agentCommands[agent] ?? [agent], model), workerPrompt(row, branch)];
+    const own = !option.agent || option.agent === agent;
+    const model = own ? option.model : undefined;
+    const effort = own ? option.effort : undefined;
+    const argv = [...(machine.path ? ['env', `PATH=${machine.path}`] : []), ...withEffort(withModel(agentCommands[agent] ?? [agent], model), agent, effort), workerPrompt(row, branch)];
     const started = await hc.start({ machine: machine.name, name: `psv-${state.runId}-${slug}-a${number}`, cwd: worktree, argv,
       // herdr shows every new agent terminal as a tab in whatever workspace the user has focused; this label keeps
       // workers out of the user's own workspaces, so they appear only in the task's workspace opened below.
@@ -414,7 +440,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       }
       await hc.keys(started.address, rule.keys).catch(() => {});
     }
-    const attempt = { taskId: row.id, number, machine: machine.name, agent, tier, ...(model ? { model } : {}), limitMinutes, branch, worktree, terminal: started.address, startedAt: now(),
+    const attempt = { taskId: row.id, number, machine: machine.name, agent, tier, ...(model ? { model } : {}), ...(effort ? { effort } : {}), limitMinutes, branch, worktree, terminal: started.address, startedAt: now(),
       ...(fetchFrom ? { fetchFrom } : {}) };
     const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, terminal: started.address }).catch(() => []);
     if (opened?.length) attempt.workspaces = opened;
@@ -551,7 +577,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         ...(['pending', 'failed'].includes(row.status) && tierOf(row) !== (row.tier ?? DEFAULT_TIER) ? { nextTier: tierOf(row) } : {}),
         verify: row.verify, attemptsUsed: row.attemptsUsed ?? 0,
         ...(ready(row) ? { ready: true } : {}), ...(row.note ? { note: row.note } : {}) })),
-      running: running().map(({ taskId, machine, agent, tier, model, limitMinutes, terminal, startedAt }) => ({ taskId, machine, agent, ...(tier ? { tier } : {}), ...(model ? { model } : {}), ...(limitMinutes ? { limitMinutes } : {}), terminal,
+      running: running().map(({ taskId, machine, agent, tier, model, effort, limitMinutes, terminal, startedAt }) => ({ taskId, machine, agent, ...(tier ? { tier } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(limitMinutes ? { limitMinutes } : {}), terminal,
         minutes: Math.round((now() - startedAt) / 60_000) })),
       budgets: { ...budgets, dispatchesUsed: state.counters.dispatches, replansUsed: state.counters.replans,
         minutesUsed: workerMinutes() },

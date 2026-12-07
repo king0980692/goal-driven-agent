@@ -9,7 +9,7 @@ import { parseProbe } from '../src/machines.mjs';
 import { parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
 import { createWorkspaces } from '../src/herdr-workspace.mjs';
 import { nextNudge } from '../src/pi-supervisor-extension.mjs';
-import { createEngine, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
+import { createEngine, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 
@@ -409,6 +409,10 @@ test('a task runs on its tier\'s model and time limit, and moves up a tier after
   assert.deepEqual(withModel(['env', 'A=1', 'pi-bolt', '--approve', '--model', 'old'], 'new'), ['env', 'A=1', 'pi-bolt', '--approve', '--model', 'new']);
   assert.deepEqual(withModel(['env', 'A=1', 'opencode', '--auto', '--prompt'], 'm'), ['env', 'A=1', 'opencode', '--model', 'm', '--auto', '--prompt']);
   assert.deepEqual(withModel(['claude'], undefined), ['claude']);
+  assert.deepEqual(withEffort(['claude', '--dangerously-skip-permissions'], 'claude', 'high'), ['claude', '--effort', 'high', '--dangerously-skip-permissions']);
+  assert.deepEqual(withEffort(['env', 'A=1', 'pi-bolt', '--thinking', 'low'], 'pi-bolt', 'max'), ['env', 'A=1', 'pi-bolt', '--thinking', 'max']);
+  assert.deepEqual(withEffort(['codex', 'exec'], 'codex', 'xhigh'), ['codex', '-c', 'model_reasoning_effort="xhigh"', 'exec']);
+  assert.deepEqual(withEffort(['gemini'], 'gemini', 'high'), ['gemini']);
   assert.throws(() => validateTasks([taskOf('T1', { tier: 'huge' })]), /Tier of T1/u);
   assert.equal(parsePlan(renderPlan({ goal: 'g', tasks: validateTasks([taskOf('T1', { tier: 'light' })]) })).tasks[0].tier, 'light');
 
@@ -452,12 +456,13 @@ test('each tier runs its own agent, and a tier whose agent no machine has falls 
 });
 
 test('a tier with several agent and model choices spreads its tasks across them', async t => {
-  const { open } = fixture(t, { tiers: { medium: { choices: [{ agent: 'fake', model: 'one' }, { agent: 'other', model: 'two', attemptMinutes: 9 }] } } });
+  const { open } = fixture(t, { tiers: { medium: { choices: [{ agent: 'fake', model: 'one', effort: 'low' }, { agent: 'other', model: 'two', attemptMinutes: 9 }] } } });
   const engine = await open();
   await engine.writePlan({ goal: 'g', tasks: [taskOf('T1'), taskOf('T2'), taskOf('T3')] });
   const started = await engine.dispatch();
   const used = started.running.map(row => `${row.agent}/${row.model}`).sort();
   assert.deepEqual(used, ['fake/one', 'fake/one', 'other/two']);
+  assert.deepEqual(started.running.filter(row => row.agent === 'fake').map(row => row.effort), ['low', 'low']);
   assert.deepEqual(started.running.filter(row => row.agent === 'other').map(row => row.limitMinutes), [9]);
   await engine.collect({ waitSeconds: 30 });
 });
