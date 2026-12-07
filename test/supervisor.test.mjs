@@ -15,10 +15,12 @@ const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encodi
 
 // The stand-in worker does what the prompt asks unless the task description carries a MODE_ marker.
 const agentScript = `#!/bin/sh
-id=$(printf '%s' "$1" | sed -n '1s/.*task \\([^:]*\\):.*/\\1/p')
+# The task text is the last argument; flags such as --model come before it.
+for prompt; do :; done
+id=$(printf '%s' "$prompt" | sed -n '1s/.*task \\([^:]*\\):.*/\\1/p')
 branch=$(git rev-parse --abbrev-ref HEAD)
-case "$1" in *MODE_SILENT*) exit 0 ;; esac
-case "$1" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
+case "$prompt" in *MODE_SILENT*) exit 0 ;; esac
+case "$prompt" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
 git add -A
 git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
 git push -q origin "HEAD:refs/heads/$branch"
@@ -34,8 +36,12 @@ function localHc() {
       resolve({ code: error ? error.code ?? 1 : 0, stdout, stderr }))),
     async start({ machine, name, cwd, argv }) {
       const address = `t${terminals.size + 1}`;
-      const child = spawn(argv[0], argv.slice(1), { cwd, stdio: 'ignore' });
-      terminals.set(address, new Promise(resolve => child.on('exit', resolve)));
+      // A terminal listed in quits stands for an agent that exits at once, before doing anything.
+      if (this.quits?.has(address)) terminals.set(address, Promise.resolve());
+      else {
+        const child = spawn(argv[0], argv.slice(1), { cwd, stdio: 'ignore' });
+        terminals.set(address, new Promise(resolve => child.on('exit', resolve)));
+      }
       this.started.push({ machine, name, cwd, argv });
       return { address };
     },
@@ -44,6 +50,8 @@ function localHc() {
       await terminals.get(terminal);
       return { ended: true, reason: 'exit' };
     },
+    quits: new Set(),
+    async get(terminal) { return this.quits.has(terminal) ? { state: 'finished', exit_code: 2 } : { state: 'live' }; },
     screens: {},
     pressed: [],
     async read(terminal) { return this.screens[terminal]?.shift() ?? ''; },
@@ -484,4 +492,17 @@ test('large files go to the shared folder, and a branch that commits one is refu
   assert.equal(byTask.T2.outcome, 'failed');
   assert.match(byTask.T2.reason, /over 1 MB \(big\.bin \(2 MB\)\)/u);
   assert.ok(existsSync(join(root, 'shared')));
+});
+
+test('an agent that quits at start is set aside without using an attempt, and the next choice of the tier runs', async t => {
+  const { open, hc } = fixture(t, { tiers: { medium: { choices: [{ agent: 'fake', model: 'one' }, { agent: 'other', model: 'two' }] } } });
+  hc.quits.add('t1');
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1')] });
+  const started = await engine.dispatch();
+  assert.deepEqual(started.dispatched.map(row => [row.agent, row.tier]), [['other', 'medium']]);
+  assert.match(started.unusableAgents[`${LOCAL}/fake`], /quit at start with exit code 2/u);
+  const collected = await engine.collect({ waitSeconds: 30 });
+  assert.equal(collected.settled[0].outcome, 'done', collected.settled[0].reason);
+  assert.equal((await engine.status()).tasks[0].attemptsUsed, 1);
 });

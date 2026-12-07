@@ -78,7 +78,7 @@ export const STARTUP_SCREENS = Object.freeze([
   { match: /Sign in with ChatGPT|Select login method|Please run \/login|Sign in with Google|How would you like to authenticate|No models available|paste the authorization code|Please sign in to/iu,
     fail: 'is not signed in' },
   // An agent that refuses its own configuration or the model it was given will not get better by retrying the task.
-  { match: /Error loading config|invalid model selection|is not recognized as a known model/iu,
+  { match: /Error loading config|invalid model selection|is not recognized as a known model|^Error: model_providers/imu,
     fail: 'cannot start: its configuration or the model it was given is rejected' },
   // A spent quota is not permanent: the agent is set aside for an hour instead of for good.
   { match: /usage limit has been reached|hit your usage limit|usage limit reached|rate limit exceeded/iu,
@@ -457,7 +457,12 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     for (let look = 0, clean = 0; look < 6 && clean < 2; look++) {
       await sleep(startupMs);
       const screen = await hc.read(started.address, 0).catch(() => '');
-      const rule = STARTUP_SCREENS.find(candidate => candidate.match.test(screen));
+      // An agent that quits at once with an error (a broken configuration, an unknown flag) never ran the task: set it
+      // aside for an hour like a spent quota, instead of using up an attempt and raising the task's tier.
+      const info = await hc.get?.(started.address).catch(() => undefined);
+      const quit = info?.state === 'finished' && info.exit_code ? {
+        fail: `quit at start with exit code ${info.exit_code}: ${tail(screen.trim().split('\n').slice(-2).join(' '), 200)}`, forMinutes: 60 } : undefined;
+      const rule = quit ?? STARTUP_SCREENS.find(candidate => candidate.match.test(screen));
       if (!rule) { clean++; continue; }
       clean = 0;
       if (rule.fail) {

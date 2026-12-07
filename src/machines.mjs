@@ -92,11 +92,13 @@ export async function discoverMachines({ hc, refresh = false, now = Date.now,
       return { ...base, usable: false, reason: `not labelled yet: pi-supervisor machine set ${name} --tags <a,b> --notes "<what it is for>"` };
     }
     let probe = cache[name];
-    if (refresh || typeof probe?.path !== 'string' || !Array.isArray(probe.tools) || now() - probe.probedAt > maxAgeMs) {
+    // A probe taken before the list of known agents changed has not looked for the new ones.
+    if (refresh || typeof probe?.path !== 'string' || !Array.isArray(probe.tools) || now() - probe.probedAt > maxAgeMs
+      || probe.knownAgents !== KNOWN_AGENTS.join(' ')) {
       try {
         const result = await hc.exec(name, probeScript, { timeoutMs: 45_000 });
         if (result.code !== 0) throw new Error(result.stderr.trim() || `probe exited ${result.code}`);
-        probe = { ...parseProbe(result.stdout), probedAt: now() };
+        probe = { ...parseProbe(result.stdout), probedAt: now(), knownAgents: KNOWN_AGENTS.join(' ') };
         cache[name] = probe;
       } catch (error) {
         return { ...base, usable: false, reason: `unreachable: ${error.message}` };
