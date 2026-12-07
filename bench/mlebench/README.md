@@ -4,7 +4,7 @@
 
 ```sh
 mlebench prepare -c spooky-author-identification --data-dir ~/mle-bench-data   # 在 ~/mle-bench-src/.venv 執行;需要 ~/.kaggle/kaggle.json 並先在 Kaggle 加入該比賽
-bench/mlebench/herdr.sh spooky-author-identification   # 啟動並在 mac-m1 開 workspace「<比賽>」(Supervisor、評分、log 三個 pane)
+bench/mlebench/herdr.sh spooky-author-identification   # 啟動並在 mac-m1 開 workspace「<比賽>」(左:Supervisor;右:plan.md 每個任務一行,顯示狀態、tier、標題;評分在隱藏的 hc terminal `<Supervisor 名稱>-eval`)
 bench/mlebench/start.sh spooky-author-identification   # 只啟動,不開 workspace
 bench/mlebench/eval.sh spooky-author-identification    # 評 psv/integration 的 submission/submission.csv
 ```

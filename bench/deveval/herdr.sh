@@ -1,7 +1,8 @@
 #!/bin/sh
 # Shows a run where the Supervisor runs, on this machine ($DEVEVAL_SELF, default mac-m1): one herdr workspace per
-# repository, named after it, with one tab of three panes: the supervisor, the evaluation that follows it, and the
-# supervisor's log. Workers' own worktree workspaces open on their machines as before. This machine has no herdr server
+# repository, named after it, with one tab of two panes: the supervisor on the left and, on the right, one line per task of
+# its plan.md (status, tier, title). The evaluation that follows the run has its own hidden hc terminal (`hc attach
+# <supervisor name>-eval`) so it does not take a pane. Workers' own worktree workspaces open on their machines as before. This machine has no herdr server
 # of its own; the herdr server on $DEVEVAL_SERVER (default leon) shows it as the hc machine $DEVEVAL_SELF, so workspaces are
 # made there with --machine and their panes are shells on this machine. Several repositorys start several runs at once.
 set -eu
@@ -38,18 +39,22 @@ for id in "$@"; do
   # The supervisor lives in an hc terminal on this machine, so it survives the workspace; the pane only shows it.
   # A Supervisor terminal that has finished, or whose run folder was removed (pi-supervisor reset), is left over from an
   # earlier run: remove it so this one starts fresh instead of showing the old screen.
+  evaluation="$name-eval"   # the evaluation's hc terminal
   if hc get "$name" 2>/dev/null | grep -q '"state":"live"' && [ -d "$home/runs/$id" ]; then :; else
-    hc kill "$name" >/dev/null 2>&1 || true
-    hc rm "$name" >/dev/null 2>&1 || true
+    for old in "$name" "$evaluation"; do hc kill "$old" >/dev/null 2>&1 || true; hc rm "$old" >/dev/null 2>&1 || true; done
     "$here/start.sh" "$id"
+  fi
+  # The evaluation waits for the supervisor, then scores the run; one per run.
+  if ! hc get "$evaluation" 2>/dev/null | grep -q '"state":"live"'; then
+    hc rm "$evaluation" >/dev/null 2>&1 || true
+    hc run --bg --no-parent --name "$evaluation" --label herdr-native.hidden=1 --cwd "$home" -- \
+      env PATH="$PATH" DEVEVAL_HOME="$home" DEVEVAL_GRADER="${DEVEVAL_GRADER:-leon}" "$here/eval-when-done.sh" "$id" >/dev/null
   fi
   # Shown only inside the workspace, not also as a tab of its own.
   hc label "$name" herdr-native.hidden=1 >/dev/null
   root=$(herdr 'r["root_pane"]["pane_id"]' workspace create --label "$label" --no-focus)
-  evaluation=$(herdr 'r["pane"]["pane_id"]' pane split "$root" --direction right --ratio 0.42)
-  log=$(herdr 'r["pane"]["pane_id"]' pane split "$evaluation" --direction down --ratio 0.6)
+  plan=$(herdr 'r["pane"]["pane_id"]' pane split "$root" --direction right --ratio 0.42)
   run_in "$root" "$(here_cmd "hc attach $name")"
-  run_in "$evaluation" "$(here_cmd "DEVEVAL_HOME=$(shq "$home") DEVEVAL_GRADER=$(shq "${DEVEVAL_GRADER:-leon}") $(shq "$here/eval-when-done.sh") $id")"
-  run_in "$log" "$(here_cmd "$(shq "$here/../webgen/watch.sh") $(shq "$home/runs/$id")")"
+  run_in "$plan" "$(here_cmd "$(shq "$here/../plan-view.sh") $(shq "$home/runs/$id/plan.md")")"
   echo "$id: workspace $label on $self (herdr on $server)"
 done

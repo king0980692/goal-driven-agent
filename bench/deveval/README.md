@@ -4,7 +4,7 @@
 
 ```sh
 bench/deveval/show.sh                 # 列出 22 個 repository;加名稱看 PRD 與哪些內容不給 Supervisor
-bench/deveval/herdr.sh lice readtime  # 啟動並在 mac-m1 每題開一個 workspace「<題名>」(Supervisor、評測、log 三個 pane)
+bench/deveval/herdr.sh lice readtime  # 啟動並在 mac-m1 每題開一個 workspace「<題名>」(左:Supervisor;右:plan.md 每個任務一行,顯示狀態、tier、標題;評測在隱藏的 hc terminal `<Supervisor 名稱>-eval`)
 bench/deveval/tmux.sh lice readtime   # 同上,但改開在本機 tmux session「deveval」
 bench/deveval/start.sh lice           # 建立 runs/lice,把 PRD 交給 pi-supervisor(在 hc terminal 內執行)
 bench/deveval/eval.sh lice            # 取出 psv/integration 的成品,加上隱藏測試,在 leon 上用 uv 執行
