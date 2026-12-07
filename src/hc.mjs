@@ -3,7 +3,18 @@ import { execFile } from 'node:child_process';
 export const LOCAL = 'local';
 export const EXEC_MAX_SECONDS = 600;
 
-function run(binary, args, { timeoutMs, input, signal } = {}) {
+export function executionIdentity(record) {
+  const ownerCoreId = record?.owner_core_id;
+  const terminalAddress = record?.terminal_address;
+  const holderInstance = record?.holder_instance;
+  const programInstance = record?.program_instance;
+  const valid = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/u.test(value);
+  if (!valid(ownerCoreId) || !valid(holderInstance) || !valid(programInstance)
+      || typeof terminalAddress !== 'string' || !/^t[1-9][0-9bcdfghjkmnpqrstvwxyz]{0,7}$/u.test(terminalAddress)) return undefined;
+  return { owner_core_id: ownerCoreId, terminal_address: terminalAddress, holder_instance: holderInstance, program_instance: programInstance };
+}
+
+function run(binary, args, { timeoutMs, signal } = {}) {
   return new Promise((resolve, reject) => {
     const child = execFile(binary, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal }, (error, stdout, stderr) => {
       if (error && typeof error.code !== 'number') {
@@ -11,7 +22,7 @@ function run(binary, args, { timeoutMs, input, signal } = {}) {
       }
       resolve({ code: error ? error.code : 0, stdout, stderr });
     });
-    child.stdin?.end(input ?? '');
+    child.stdin?.end();
   });
 }
 
@@ -50,6 +61,10 @@ export function createHc({ binary = 'hc' } = {}) {
     },
     async get(terminal) {
       return parse(await run(binary, ['get', '--json', terminal]), 'get');
+    },
+    async identity(execution, signal) {
+      const target = `${execution.owner_core_id}/${execution.terminal_address}`;
+      return parse(await run(binary, ['identity', '--json', target], { signal, timeoutMs: 2500 }), 'identity');
     },
     async wait(terminal, seconds, signal) {
       return parse(await run(binary, ['wait', '--json', '--timeout', String(seconds), terminal],

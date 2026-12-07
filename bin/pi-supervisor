@@ -17,6 +17,7 @@ the psv/integration branch. Run it again later to continue the same plan.
 
   --new      start a fresh conversation (the plan and its progress are kept)
   status     print the plan, running workers and budgets as JSON, then exit
+  project-view --config FILE  print one registered Project's read-only snapshot
   reset      forget the goal, plan and all progress for this folder, on every machine (--yes skips the question)
 
 Machines:
@@ -74,6 +75,17 @@ async function machineCommand([action, ...rest]) {
 }
 
 const fail = message => { console.error(`pi-supervisor: ${message}`); process.exit(1); };
+
+if (args[0] === 'project-view') {
+  if (args.length !== 3 || args[1] !== '--config' || !args[2]) {
+    fail('usage: pi-supervisor project-view --config FILE');
+  }
+  const { readProjectView } = await import(join(source, 'project-view.mjs'));
+  try { console.log(JSON.stringify(await readProjectView(args[2]))); }
+  catch (error) { fail(`${error.code ?? 'PROJECT_VIEW_ERROR'}: ${error.message}`); }
+  process.exit(0);
+}
+
 const found = name => {
   try { return execFileSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).trim(); } catch { return undefined; }
 };

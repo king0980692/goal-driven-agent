@@ -169,10 +169,15 @@ test('the dispatch budget stops new workers', async t => {
   await assert.rejects(engine.dispatch(), { code: 'STOPPED' });
 });
 
-test('work in flight survives a supervisor restart', async t => {
-  const { repo, open } = fixture(t);
+test('work in flight and its execution receipt survive a supervisor restart', async t => {
+  const { repo, hc, open } = fixture(t);
+  const start = hc.start.bind(hc);
+  const execution = { owner_core_id: 'owner', terminal_address: 't1', holder_instance: 'holder', program_instance: 'program' };
+  hc.start = async args => ({ ...await start(args), execution });
   await (await open()).writePlan({ goal: 'g', tasks: [taskOf('T1')] });
   await (await open()).dispatch();
+  const state = JSON.parse(readFileSync(join(repo, '.pi-supervisor', 'state.json'), 'utf8'));
+  assert.deepEqual(state.attempts[0].execution, execution);
   const restarted = await open();
   assert.equal((await restarted.status()).running.length, 1);
   const collected = await restarted.collect();

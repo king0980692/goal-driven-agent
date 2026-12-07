@@ -4,7 +4,7 @@ import { appendFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/prom
 import { createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { hash, requireThat } from './contract.mjs';
-import { EXEC_MAX_SECONDS, LOCAL } from './hc.mjs';
+import { EXEC_MAX_SECONDS, LOCAL, executionIdentity } from './hc.mjs';
 import { discoverMachines, KNOWN_AGENTS } from './machines.mjs';
 import { parsePlan, renderPlan, validateTasks } from './plan.mjs';
 
@@ -301,10 +301,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       }
       await hc.keys(started.address, rule.keys).catch(() => {});
     }
+    const execution = executionIdentity(started.execution);
     const attempt = { taskId: row.id, number, machine: machine.name, agent, branch, worktree, terminal: started.address, startedAt: now(),
-      ...(fetchFrom ? { fetchFrom } : {}) };
-    const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, repo, terminal: started.address }).catch(() => []);
-    if (opened?.length) attempt.workspaces = opened;
+      ...(execution ? { execution } : {}), ...(fetchFrom ? { fetchFrom } : {}) };
     state.attempts.push(attempt);
     state.counters.dispatches++;
     state.startedAt ??= now();
@@ -313,6 +312,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     delete row.note;
     await journal({ type: 'dispatched', ...attempt });
     await save();
+    const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, repo, terminal: started.address, execution }).catch(() => []);
+    if (opened?.length) {
+      attempt.workspaces = opened;
+      await save();
+    }
     return attempt;
   }
 

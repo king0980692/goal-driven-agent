@@ -61,6 +61,31 @@ pi-supervisor machine ls [--refresh]
 
 狀態存於 repo 內的 `.pi-supervisor/`(已自動加入 git exclude):`state.json`、`journal.jsonl` 與 Supervisor 的 Pi Session。
 
+## Project View 唯讀快照
+
+從 Supervisor 所在機器讀取一個已登記專案。先建立操作者控制的設定檔，各 ID 在同一來源內保持穩定：
+
+```json
+{
+  "schemaVersion": 1,
+  "authorityId": "supervisor-home",
+  "epoch": "initial",
+  "projectId": "spooky",
+  "projectName": "spooky-author-identification",
+  "projectRoot": "/absolute/path/to/spooky-author-identification",
+  "supervisorId": "spooky-supervisor",
+  "supervisorName": "Spooky supervisor"
+}
+```
+
+```sh
+pi-supervisor project-view --config ~/.config/pi-supervisor/spooky-view.json
+```
+
+輸出一筆 JSON。命令可在任意 cwd 執行，只讀設定檔與登記目錄下的 `.pi-supervisor/state.json`，無需 git、hc 或 Pi。`sourceRevision` 是輸出 Project 資料的內容摘要，可判斷變更。`observedAt` 是這次讀取時間，`sourceUpdatedAt` 是狀態檔時間。摘要沒有排序語意，將來的服務層可以另提供單調版本。
+
+`workers` 每列對應一次 attempt，重試有獨立 ID。已記結果的 attempt 為 `historical`。新版 hc 啟動 Worker 時會回傳執行身分，讀取器與該 owner 核對後將它標為 `live`，並提供 hc 的 `liveStatus`。有 terminal 紀錄但身分尚未確認時為 `unverified`，缺紀錄為 `unavailable`。`hcPath` 可指定 owner 本機的 hc 執行檔，預設為 `$HOME/.local/bin/hc`。舊版相容，沒有執行身分的 attempt 仍可查看。已有 Worker 紀錄而對應 Task 不再存在時，保留 Worker 歷史且省略其 assignment。Machine 欄位是記錄中的 alias。輸出不包含目標全文、任務描述、驗收指令或 workspace receipt。若狀態檔不存在、損毀或版本不支援，命令以非零狀態結束。
+
 ## 測試
 
 ```sh
