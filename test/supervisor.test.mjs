@@ -20,6 +20,7 @@ for prompt; do :; done
 id=$(printf '%s' "$prompt" | sed -n '1s/.*task \\([^:]*\\):.*/\\1/p')
 branch=$(git rev-parse --abbrev-ref HEAD)
 case "$prompt" in *MODE_SILENT*) exit 0 ;; esac
+case "$prompt" in *MODE_SLOW*) sleep 3 ;; esac
 case "$prompt" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
 git add -A
 git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
@@ -438,11 +439,13 @@ test('a task runs on its tier\'s model and time limit, and moves up a tier after
   assert.deepEqual(tiersRun, [['light', 'cheap'], ['medium', null], ['tough', 'strong']]);
   const failed = await engine.status();
   assert.equal(statusOf(failed, 'T1'), 'failed');
-  // A replan that asks for light again still gets tough.
-  const replanned = await engine.writePlan({ tasks: [taskOf('T1', { tier: 'light', verify: 'test -f T1.txt' })] });
+  // A replan of the same task that asks for light again still gets tough; rewriting the task makes it new work at light.
+  const replanned = await engine.writePlan({ tasks: [taskOf('T1', { tier: 'light', verify: 'test -f never.txt' })] });
   assert.equal(replanned.tasks[0].nextTier, 'tough');
+  const rewritten = await engine.writePlan({ tasks: [taskOf('T1', { tier: 'light', verify: 'test -f T1.txt' })] });
+  assert.equal(rewritten.tasks[0].nextTier, undefined);
   const again = await engine.dispatch();
-  assert.equal(again.running[0].tier, 'tough');
+  assert.equal(again.running[0].tier, 'light');
   await engine.collect({ waitSeconds: 30 });
 });
 
@@ -537,4 +540,20 @@ test('plan.md starts with a stage checklist built from the dependencies', () => 
   ].join('\n'));
   // The checklist is not read back: the tasks are.
   assert.deepEqual(parsePlan(text.replace('[ ] stage-3', '[x] stage-3')).tasks.find(row => row.id === 'SUBMIT').status, 'pending');
+});
+
+test('a retry never gets less time than an earlier attempt, and one after a timeout gets half as much again', async t => {
+  const { open } = fixture(t, { budgets: { attemptMinutes: 0.01 }, tiers: { medium: { attemptMinutes: 0.01 }, tough: { attemptMinutes: 0.005 } } });
+  const engine = await open();
+  // The worker sleeps past its limit.
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'MODE_SLOW' })] });
+  const first = await engine.dispatch();
+  assert.equal(first.running[0].limitMinutes, 0.01);
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  const collected = await engine.collect({ waitSeconds: 1 });
+  assert.match(collected.settled[0].reason, /no result after/u);
+  const second = await engine.dispatch();
+  assert.equal(second.running[0].tier, 'tough');
+  assert.equal(second.running[0].limitMinutes, 1);
+  await engine.collect({ waitSeconds: 30 });
 });

@@ -21,6 +21,8 @@ export const DEFAULT_BUDGETS = Object.freeze({
 // What each tier changes for a worker, from config.json tiers.<tier>: the agent, the model (passed with --model) and the
 // time limit. Unset, the agent comes from `prefer` and the model from the agent's own command. The medium tier's default
 // limit is budgets.attemptMinutes, so a configuration without tiers behaves as before.
+// The longest a finished task's shared results may take to copy back.
+export const SYNC_MAX_MINUTES = 60;
 export const DEFAULT_TIER_MINUTES = Object.freeze({ lightest: 15, light: 30, tough: 120 });
 
 // Puts `--model <model>` into an agent command: replaces one already there, or adds it right after the program, past any
@@ -262,9 +264,12 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     const next = [];
     for (const row of incoming) {
       const existing = task(row.id);
+      // The tier raised by failures stays, unless the task itself was rewritten (new description or acceptance command):
+      // then it is new work, and the plan's tier for it counts again.
+      const rewritten = existing && (existing.description !== row.description || existing.verify !== row.verify);
       if (existing && ['done', 'running'].includes(existing.status)) next.push(existing);
       else next.push({ ...row, status: 'pending', attemptsUsed: existing?.status === 'failed' ? 0 : existing?.attemptsUsed ?? 0,
-        ...(existing?.floor ? { floor: existing.floor } : {}),
+        ...(existing?.floor && !rewritten ? { floor: existing.floor } : {}),
         ...(existing?.note && existing.status !== 'failed' ? { note: existing.note } : {}) });
     }
     for (const existing of state.tasks) {
@@ -385,9 +390,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         `- Large files (datasets you download, model weights, checkpoints, caches, any file over ${maxFileMb} MB) go in the shared folder, never in git: write them only under $PSV_SHARED/${row.id}/ (now ${sharedPath}/${row.id}).`,
         '- Outputs of finished tasks are in $PSV_SHARED/<their task id>/. Read them there; do not change another task\'s folder.',
         '- Code you commit must find these files through the PSV_SHARED environment variable, not a fixed path, because the folder is elsewhere on each machine.',
+        `- Files only this run needs, such as checkpoints, virtual environments, downloaded weights and caches, go under $PSV_SHARED/${row.id}/local/. That folder stays on this machine and is never copied, so keep there nothing a later task must read: put predictions and other results directly in $PSV_SHARED/${row.id}/.`,
       ] : [`- Do not commit any file over ${maxFileMb} MB; leave large outputs out of git with .gitignore.`]),
       `- The supervisor will merge your branch and, on this machine, run this acceptance command: ${row.verify}`,
       '- Run that command yourself before finishing.',
+      '- Run long commands such as training in the foreground and wait until they finish, however long they take. Never leave work running in the background or end your turn to wait for a notification: when you stop, your task is over, and whatever is not committed and pushed is lost.',
       `- When finished, commit everything and run: git push origin HEAD:refs/heads/${branch}`,
       '- If you cannot finish, write the reason to BLOCKED.md, commit it and push the same way. Do not wait for answers; nobody is watching.',
       ...(previous ? ['', `The previous attempt failed: ${previous.reason}`] : []),
@@ -414,7 +421,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         `shared=${sharedDir()}`, `mkdir -p "$shared"/${shq(row.id)}`,
         ...(machine.name === shared.machine ? [] : [
           `ssh -o BatchMode=yes ${shq(sharedTarget)} mkdir -p ${shq(shared.path)} || { echo "PSV_SHARED_FAILED cannot reach ${sharedTarget}"; exit 4; }`,
-          `rsync -a -e 'ssh -o BatchMode=yes' ${shq(`${sharedTarget}:${shared.path}/`)} "$shared/" || { echo "PSV_SHARED_FAILED rsync from ${sharedTarget}"; exit 4; }`,
+          `rsync -a --exclude='/*/local/' -e 'ssh -o BatchMode=yes' ${shq(`${sharedTarget}:${shared.path}/`)} "$shared/" || { echo "PSV_SHARED_FAILED rsync from ${sharedTarget}"; exit 4; }`,
         ]),
         'echo "PSV_SHARED_DIR=$(cd "$shared" && pwd)"',
       ] : []),
@@ -443,7 +450,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     const sharedPath = /^PSV_SHARED_DIR=(.+)$/mu.exec(prepared.stdout)?.[1];
     // The worker gets the machine's login PATH so the agent and the project's own tools are found.
     // The choice's model belongs to the choice's agent; any other agent keeps the model of its own command.
-    const limitMinutes = option.attemptMinutes ?? tiers[tier].attemptMinutes;
+    // A retry never gets less time than an earlier attempt of the task had, and one after a timeout gets half as much again,
+    // whatever its tier's own limit: a task that ran out of time is not helped by a stronger model with a shorter clock.
+    const earlier = state.attempts.filter(attempt => attempt.taskId === row.id && attempt.outcome === 'failed');
+    const earned = Math.max(0, ...earlier.map(attempt => attempt.timedOut ? Math.ceil(limitOf(attempt) * 1.5) : limitOf(attempt)));
+    const limitMinutes = Math.max(option.attemptMinutes ?? tiers[tier].attemptMinutes, earned);
     const own = !option.agent || option.agent === agent;
     const model = own ? option.model : undefined;
     const effort = own ? option.effort : undefined;
@@ -539,15 +550,34 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       .map(match => `${match[2] || '(unnamed)'} (${Math.round(Number(match[1]) / 1048576)} MB)`).slice(0, 5);
   }
 
-  // Sends a finished task's shared subfolder from its machine to the machine holding the shared folder.
+  // Sends a finished task's shared subfolder, without its local/ part, from its machine to the machine holding the shared
+  // folder. It runs in a hidden terminal of its own rather than through hc exec, which stops after ten minutes, so a large
+  // result can take as long as SYNC_MAX_MINUTES.
   async function sendShared(row, attempt) {
     if (!shared || !attempt.shared || attempt.machine === shared.machine) return { ok: true };
-    const sent = await hc.exec(attempt.machine, [
+    const failed = detail => ({ ok: false, reason: `could not copy $PSV_SHARED/${row.id} from ${attempt.machine} to ${sharedTarget}: ${detail}` });
+    const script = [
       `[ -d ${shq(`${attempt.shared}/${row.id}`)} ] || exit 0`,
-      `rsync -a -e 'ssh -o BatchMode=yes' ${shq(`${attempt.shared}/${row.id}/`)} ${shq(`${sharedTarget}:${shared.path}/${row.id}/`)}`,
-    ].join('\n'), { timeoutMs: EXEC_MAX_SECONDS * 1000 }).catch(error => ({ code: 1, stdout: '', stderr: error.message }));
-    return sent.code === 0 ? { ok: true }
-      : { ok: false, reason: `could not copy $PSV_SHARED/${row.id} from ${attempt.machine} to ${sharedTarget}: ${tail(sent.stderr || sent.stdout, 400)}` };
+      `rsync -a --exclude=/local/ -e 'ssh -o BatchMode=yes' ${shq(`${attempt.shared}/${row.id}/`)} ${shq(`${sharedTarget}:${shared.path}/${row.id}/`)}`,
+    ].join('\n');
+    let terminal;
+    try {
+      terminal = (await hc.start({ machine: attempt.machine, name: `psv-${state.runId}-sync-${row.id.toLowerCase().replace(/[^a-z0-9_-]/gu, '-').slice(0, 12)}-a${attempt.number}`,
+        cwd: attempt.shared, argv: ['sh', '-c', script], labels: { 'psv.project': projectKey, 'herdr-native.hidden': '1' } })).address;
+      const deadline = now() + SYNC_MAX_MINUTES * 60_000;
+      for (;;) {
+        const waited = await hc.wait(terminal, 540);
+        if (waited.reason !== 'timeout') break;
+        if (now() > deadline) return failed(`still copying after ${SYNC_MAX_MINUTES} minutes`);
+      }
+      const info = await hc.get?.(terminal).catch(() => undefined);
+      if (info?.exit_code) return failed(`rsync exited ${info.exit_code}: ${tail(await hc.read(terminal, 10).catch(() => ''), 400)}`);
+      return { ok: true };
+    } catch (error) {
+      return failed(error.message);
+    } finally {
+      if (terminal) await hc.kill(terminal);
+    }
   }
 
   // Merges the worker's branch into a scratch checkout of the integration branch and runs the acceptance command there.
@@ -614,6 +644,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       state.counters.replans = 0;
     } else {
       attempt.reason = result.reason;
+      if (result.timedOut) attempt.timedOut = true;
       // The next attempt, and any after a replan, runs one tier higher than this one did.
       row.floor = Math.min(TIERS.length - 1, Math.max(row.floor ?? 0, TIERS.indexOf(attempt.tier ?? DEFAULT_TIER) + 1));
       row.status = row.attemptsUsed >= budgets.maxAttempts ? 'failed' : 'pending';
@@ -770,7 +801,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         for (const attempt of open) {
           if (!ended.has(attempt)) continue;
           settled.push(await settle(attempt, overdue.includes(attempt)
-            ? { ok: false, reason: `no result after ${limitOf(attempt)} minutes; the worker was stopped` } : undefined));
+            ? { ok: false, timedOut: true, reason: `no result after ${limitOf(attempt)} minutes; the worker was stopped` } : undefined));
         }
       }
       return { settled, ...summary() };
