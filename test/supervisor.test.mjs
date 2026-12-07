@@ -18,7 +18,7 @@ const agentScript = `#!/bin/sh
 id=$(printf '%s' "$1" | sed -n '1s/.*task \\([^:]*\\):.*/\\1/p')
 branch=$(git rev-parse --abbrev-ref HEAD)
 case "$1" in *MODE_SILENT*) exit 0 ;; esac
-case "$1" in *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
+case "$1" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
 git add -A
 git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
 git push -q origin "HEAD:refs/heads/$branch"
@@ -52,7 +52,7 @@ function localHc() {
   };
 }
 
-function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers } = {}) {
+function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers, shared, maxFileMb } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'psv-test-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'project');
@@ -67,7 +67,8 @@ function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers } = {}) {
   const local = { name: LOCAL, usable: true, slots: 4, cpus: 8, agents: ['fake'], tags: ['macos', 'fake'] };
   const open = () => createEngine({
     repo, hc, workspaces, discover: async () => machines ?? [local],
-    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets, minFreeGb, tiers },
+    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets, minFreeGb, tiers, maxFileMb,
+      ...(shared ? { shared: { machine: LOCAL, root: join(root, 'shared') } } : {}) },
   });
   return { root, repo, hc, open };
 }
@@ -465,4 +466,22 @@ test('a tier with several agent and model choices spreads its tasks across them'
   assert.deepEqual(started.running.filter(row => row.agent === 'fake').map(row => row.effort), ['low', 'low']);
   assert.deepEqual(started.running.filter(row => row.agent === 'other').map(row => row.limitMinutes), [9]);
   await engine.collect({ waitSeconds: 30 });
+});
+
+test('large files go to the shared folder, and a branch that commits one is refused', async t => {
+  const { open, root, hc } = fixture(t, { shared: true, maxFileMb: 1 });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [
+    taskOf('T1', { description: 'MODE_SHARED', verify: 'test -f T1.txt && test -s "$PSV_SHARED/T1/model.bin"' }),
+    taskOf('T2', { description: 'MODE_BIG' }),
+  ] });
+  await engine.dispatch();
+  assert.ok(hc.started.every(({ argv }) => argv.some(word => word.startsWith('PSV_SHARED=') && word.includes(join(root, 'shared')))));
+  assert.match(hc.started[0].argv.at(-1), /\$PSV_SHARED\/T1\//u);
+  const collected = await engine.collect({ waitSeconds: 30 });
+  const byTask = Object.fromEntries(collected.settled.map(row => [row.taskId, row]));
+  assert.equal(byTask.T1.outcome, 'done', byTask.T1.reason);
+  assert.equal(byTask.T2.outcome, 'failed');
+  assert.match(byTask.T2.reason, /over 1 MB \(big\.bin \(2 MB\)\)/u);
+  assert.ok(existsSync(join(root, 'shared')));
 });

@@ -134,6 +134,19 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // The tier the next attempt of a task runs at: the Supervisor's choice, raised by failures, never lowered by a later plan.
   const tierOf = row => TIERS[Math.min(TIERS.length - 1, Math.max(TIERS.indexOf(row.tier ?? DEFAULT_TIER), row.floor ?? 0))];
   const limitOf = attempt => attempt.limitMinutes ?? budgets.attemptMinutes;
+  // Large files go to a shared folder instead of git (config.json shared: { machine, root, ssh }). The folder lives on one
+  // machine; every other machine keeps a copy at the same path under its home, filled with rsync over ssh before a worker
+  // starts, and sends back the folder of a task it finished. Each task writes only into its own subfolder.
+  const shared = config.shared?.machine ? {
+    machine: config.shared.machine,
+    path: `${String(config.shared.root ?? 'psv-shared').replace(/\/+$/u, '')}/${projectKeyOf(repo)}`,
+    ssh: config.shared.ssh,
+  } : undefined;
+  // The folder in a shell command on the machine: a relative root is under the home folder.
+  const sharedDir = () => shared.path.startsWith('/') ? shq(shared.path) : `"$HOME"/${shq(shared.path)}`;
+  let sharedTarget = shared?.ssh ?? shared?.machine;
+  // Files above this size may not be committed: they make every clone and merge slow, and belong in the shared folder.
+  const maxFileMb = config.maxFileMb ?? 50;
   const workRoot = config.workRoot ? shq(config.workRoot) : '"$HOME/.pi-supervisor/work"';
   // A worker on a nearly full disk fails partway through (ENOSPC while installing dependencies) and wastes an attempt,
   // so a machine with less free space than this in its work folder gets no work until a later check finds enough.
@@ -357,7 +370,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return { choice: candidates[0], reasons };
   }
 
-  function workerPrompt(row, branch) {
+  function workerPrompt(row, branch, sharedPath) {
     const previous = state.attempts.filter(attempt => attempt.taskId === row.id && attempt.outcome === 'failed').at(-1);
     return [
       `You are a worker on task ${row.id}: ${row.title}`,
@@ -367,7 +380,12 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       '', 'Rules:',
       `- Work only inside the current directory. It is a git worktree on branch ${branch}.`,
       '- Do not start other agents and do not touch other branches.',
-      '- Do not read, search or change anything outside the current directory. If a tool you need is missing, say so in BLOCKED.md instead of hunting for it across the machine.',
+      `- Do not read, search or change anything outside the current directory${sharedPath ? ' and the shared folder below' : ''}. If a tool you need is missing, say so in BLOCKED.md instead of hunting for it across the machine.`,
+      ...(sharedPath ? [
+        `- Large files (datasets you download, model weights, checkpoints, caches, any file over ${maxFileMb} MB) go in the shared folder, never in git: write them only under $PSV_SHARED/${row.id}/ (now ${sharedPath}/${row.id}).`,
+        '- Outputs of finished tasks are in $PSV_SHARED/<their task id>/. Read them there; do not change another task\'s folder.',
+        '- Code you commit must find these files through the PSV_SHARED environment variable, not a fixed path, because the folder is elsewhere on each machine.',
+      ] : [`- Do not commit any file over ${maxFileMb} MB; leave large outputs out of git with .gitignore.`]),
       `- The supervisor will merge your branch and, on this machine, run this acceptance command: ${row.verify}`,
       '- Run that command yourself before finishing.',
       `- When finished, commit everything and run: git push origin HEAD:refs/heads/${branch}`,
@@ -392,6 +410,14 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       'set -e', ...(machine.path ? [`PATH=${shq(machine.path)}`, 'export PATH'] : []), `root=${workRoot}/${shq(projectKey)}`, 'mkdir -p "$root/wt"',
       `free=$(df -Pk "$root" | awk 'NR == 2 { print int($4 / 1048576) }')`,
       `[ "\${free:-0}" -ge ${Number(minFreeGb)} ] || { echo "PSV_LOW_DISK $free"; exit 3; }`,
+      ...(shared ? [
+        `shared=${sharedDir()}`, `mkdir -p "$shared"/${shq(row.id)}`,
+        ...(machine.name === shared.machine ? [] : [
+          `ssh -o BatchMode=yes ${shq(sharedTarget)} mkdir -p ${shq(shared.path)} || { echo "PSV_SHARED_FAILED cannot reach ${sharedTarget}"; exit 4; }`,
+          `rsync -a -e 'ssh -o BatchMode=yes' ${shq(`${sharedTarget}:${shared.path}/`)} "$shared/" || { echo "PSV_SHARED_FAILED rsync from ${sharedTarget}"; exit 4; }`,
+        ]),
+        'echo "PSV_SHARED_DIR=$(cd "$shared" && pwd)"',
+      ] : []),
       `[ -d "$root/repo/.git" ] || git clone -q ${hub} "$root/repo"`,
       'cd "$root/repo"', `git remote set-url origin ${hub}`, 'git fetch -q --prune origin',
       `wt="$root/wt/"${shq(`${state.runId}-${slug}-a${number}`)}`,
@@ -409,16 +435,20 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       await save();
       throw Object.assign(new Error(`${machine.name} has only ${freeGb} GB free in its work folder (needs ${minFreeGb})`), { code: 'AGENT_UNUSABLE' });
     }
-    requireThat(prepared.code === 0 && prepared.stdout.trim().startsWith('/'), 'SETUP_FAILED',
+    const sharedFailed = /PSV_SHARED_FAILED (.*)/u.exec(prepared.stdout);
+    requireThat(!sharedFailed, 'SETUP_FAILED', `Could not copy the shared folder to ${machine.name}: ${sharedFailed?.[1]}: ${tail(prepared.stderr, 300)}`);
+    requireThat(prepared.code === 0 && prepared.stdout.trim().split('\n').at(-1).startsWith('/'), 'SETUP_FAILED',
       `Could not prepare a worktree on ${machine.name}: ${tail(prepared.stderr || prepared.stdout, 400)}`);
     const worktree = prepared.stdout.trim().split('\n').at(-1);
+    const sharedPath = /^PSV_SHARED_DIR=(.+)$/mu.exec(prepared.stdout)?.[1];
     // The worker gets the machine's login PATH so the agent and the project's own tools are found.
     // The choice's model belongs to the choice's agent; any other agent keeps the model of its own command.
     const limitMinutes = option.attemptMinutes ?? tiers[tier].attemptMinutes;
     const own = !option.agent || option.agent === agent;
     const model = own ? option.model : undefined;
     const effort = own ? option.effort : undefined;
-    const argv = [...(machine.path ? ['env', `PATH=${machine.path}`] : []), ...withEffort(withModel(agentCommands[agent] ?? [agent], model), agent, effort), workerPrompt(row, branch)];
+    const environment = [...(machine.path ? [`PATH=${machine.path}`] : []), ...(sharedPath ? [`PSV_SHARED=${sharedPath}`] : [])];
+    const argv = [...(environment.length ? ['env', ...environment] : []), ...withEffort(withModel(agentCommands[agent] ?? [agent], model), agent, effort), workerPrompt(row, branch, sharedPath)];
     const started = await hc.start({ machine: machine.name, name: `psv-${state.runId}-${slug}-a${number}`, cwd: worktree, argv,
       // herdr shows every new agent terminal as a tab in whatever workspace the user has focused; this label keeps
       // workers out of the user's own workspaces, so they appear only in the task's workspace opened below.
@@ -441,7 +471,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       await hc.keys(started.address, rule.keys).catch(() => {});
     }
     const attempt = { taskId: row.id, number, machine: machine.name, agent, tier, ...(model ? { model } : {}), ...(effort ? { effort } : {}), limitMinutes, branch, worktree, terminal: started.address, startedAt: now(),
-      ...(fetchFrom ? { fetchFrom } : {}) };
+      ...(fetchFrom ? { fetchFrom } : {}), ...(sharedPath ? { shared: sharedPath } : {}) };
     const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, terminal: started.address }).catch(() => []);
     if (opened?.length) attempt.workspaces = opened;
     state.attempts.push(attempt);
@@ -461,7 +491,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const probe = createServer().listen(0, '127.0.0.1', () => { const { port: free } = probe.address(); probe.close(() => resolve(free)); });
     });
     return command('/bin/sh', ['-c', row.verify], { cwd: scratch, timeoutMs: budgets.verifyMinutes * 60_000,
-      env: { ...process.env, PSV_PORT: String(port), PORT: String(port) } });
+      env: { ...process.env, PSV_PORT: String(port), PORT: String(port), ...(attempt.shared ? { PSV_SHARED: attempt.shared } : {}) } });
   }
 
   // Runs the acceptance command on the machine the worker used, which by construction has what the task needs (a GPU,
@@ -483,6 +513,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       'git worktree remove --force "$dir" >/dev/null 2>&1; rm -rf "$dir"; git worktree prune',
       'git worktree add -q --detach "$dir" refs/psv-verify/check || exit 97',
       'cd "$dir"',
+      ...(attempt.shared ? [`PSV_SHARED=${shq(attempt.shared)}`, 'export PSV_SHARED'] : []),
       `PSV_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' 2>/dev/null || echo $((20000 + $$ % 20000)))`,
       'PORT=$PSV_PORT; export PSV_PORT PORT',
       `if command -v timeout >/dev/null 2>&1; then timeout ${seconds} sh -c ${shq(row.verify)}; else sh -c ${shq(row.verify)}; fi`,
@@ -496,6 +527,24 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return { ...result, timedOut: result.code === 124 };
   }
 
+  // Files over maxFileMb that the branch adds anywhere in its history, as "path (N MB)".
+  async function tooLarge(ref) {
+    const listed = await command('sh', ['-c', `git rev-list --objects ${shq(`refs/heads/${INTEGRATION}..${ref}`)} | git cat-file --batch-check='%(objecttype) %(objectsize) %(rest)'`], { cwd: repo });
+    return listed.stdout.split('\n').map(line => /^blob (\d+) (.*)$/u.exec(line)).filter(match => match && Number(match[1]) > maxFileMb * 1048576)
+      .map(match => `${match[2] || '(unnamed)'} (${Math.round(Number(match[1]) / 1048576)} MB)`).slice(0, 5);
+  }
+
+  // Sends a finished task's shared subfolder from its machine to the machine holding the shared folder.
+  async function sendShared(row, attempt) {
+    if (!shared || !attempt.shared || attempt.machine === shared.machine) return { ok: true };
+    const sent = await hc.exec(attempt.machine, [
+      `[ -d ${shq(`${attempt.shared}/${row.id}`)} ] || exit 0`,
+      `rsync -a -e 'ssh -o BatchMode=yes' ${shq(`${attempt.shared}/${row.id}/`)} ${shq(`${sharedTarget}:${shared.path}/${row.id}/`)}`,
+    ].join('\n'), { timeoutMs: EXEC_MAX_SECONDS * 1000 }).catch(error => ({ code: 1, stdout: '', stderr: error.message }));
+    return sent.code === 0 ? { ok: true }
+      : { ok: false, reason: `could not copy $PSV_SHARED/${row.id} from ${attempt.machine} to ${sharedTarget}: ${tail(sent.stderr || sent.stdout, 400)}` };
+  }
+
   // Merges the worker's branch into a scratch checkout of the integration branch and runs the acceptance command there.
   // Nothing the worker says is trusted: only the pushed commits and the command's exit code count.
   async function verify(row, attempt) {
@@ -507,6 +556,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }
     const ahead = await git(['rev-list', '--count', `refs/heads/${INTEGRATION}..${ref}`]);
     if (ahead.code !== 0 || Number(ahead.stdout.trim()) === 0) return { ok: false, reason: 'the worker pushed no commits' };
+    const big = await tooLarge(ref);
+    if (big.length) {
+      const where = shared ? `put it under $PSV_SHARED/${row.id}/ instead` : 'leave it out of git';
+      return { ok: false, reason: `the branch commits files over ${maxFileMb} MB (${big.join(', ')}); remove them from the branch's history and ${where}` };
+    }
     const scratch = join(directory, 'verify', `${row.id}-a${attempt.number}`);
     await git(['worktree', 'remove', '--force', scratch]);
     await rm(scratch, { recursive: true, force: true });
@@ -524,6 +578,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         const where = attempt.machine === LOCAL ? '' : ` on ${attempt.machine}`;
         return { ok: false, reason: `acceptance command${where} ${check.timedOut ? 'timed out' : `exited ${check.code}`}: ${tail(check.stdout + check.stderr)}` };
       }
+      const sent = await sendShared(row, attempt);
+      if (!sent.ok) return sent;
       if (origin) {
         const push = await git(['push', '-q', 'origin', `${merged}:refs/heads/${INTEGRATION}`]);
         requireThat(push.code === 0, 'GIT_FAILED', `Could not publish the integration branch: ${tail(push.stderr, 400)}`);
@@ -571,6 +627,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       goal: state.goal, ...(state.spec ? { spec: state.spec } : {}), complete, ...(state.stopped && !complete ? { stopped: state.stopped.reason } : {}),
       ...(warning ? { warning } : {}),
       ...(state.unusable && Object.keys(state.unusable).length ? { unusableAgents: state.unusable } : {}),
+      ...(shared ? { sharedFolder: `${shared.path} on ${shared.machine}, copied to each worker's machine; a task writes large files to $PSV_SHARED/<task id>/` } : {}),
+      maxFileMb,
       integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
       tasks: state.tasks.map(row => ({ id: row.id, title: row.title, status: row.status, depends: row.depends, needs: row.needs,
         ...(row.agent ? { agent: row.agent } : {}), ...(row.tier ? { tier: row.tier } : {}),
@@ -603,6 +661,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
 
     machines: ({ refresh = false } = {}) => exclusive(async () => {
       const machines = await discover({ hc, refresh, now });
+      // Other machines reach the shared folder over ssh at the holder's own address, unless config.json names one.
+      if (shared && !shared.ssh) sharedTarget = machines.find(candidate => candidate.name === shared.machine)?.target ?? shared.machine;
       return machines.map(({ path, ...machine }) => ({ ...machine, agents: (machine.agents ?? []).filter(allowed), running: running().filter(attempt => attempt.machine === machine.name).length,
         ...(machine.usable && route(machine).reason ? { usable: false, reason: route(machine).reason } : {}) }));
     }),
