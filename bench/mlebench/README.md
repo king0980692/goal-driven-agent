@@ -4,7 +4,7 @@
 
 ```sh
 mlebench prepare -c spooky-author-identification --data-dir ~/mle-bench-data   # 在 ~/mle-bench-src/.venv 執行;需要 ~/.kaggle/kaggle.json 並先在 Kaggle 加入該比賽
-bench/mlebench/herdr.sh spooky-author-identification   # 啟動並在 leon 的 herdr 開 workspace「mlebench-<比賽>」(Supervisor、評分、log 三個 pane)
+bench/mlebench/herdr.sh spooky-author-identification   # 啟動並在 mac-m1 開 workspace「<比賽>」(Supervisor、評分、log 三個 pane)
 bench/mlebench/start.sh spooky-author-identification   # 只啟動,不開 workspace
 bench/mlebench/eval.sh spooky-author-identification    # 評 psv/integration 的 submission/submission.csv
 ```
@@ -12,5 +12,5 @@ bench/mlebench/eval.sh spooky-author-identification    # 評 psv/integration 的
 - 比賽資料在 `$MLEBENCH_DATA`(預設 `~/mle-bench-data`),MLE-bench 原始碼在 `$MLEBENCH_SRC`(預設 `~/mle-bench-src`)。只有 `prepared/public/` 會複製到 repo 的 `data/`,`prepared/private/` 的答案只在評分時使用。
 - 執行與評分輸出在 `$MLEBENCH_HOME`(預設 `~/mle-bench-eval`):`runs/<比賽>/` 是交給 Supervisor 的 repo,`eval/<比賽>-<時間>/summary.json` 是 `mlebench grade-sample` 的結果,另加上這個分數在原始 leaderboard 的名次。
 - 交給 Supervisor 的說明在 `goal.md`。
-- workspace 開在 `$MLEBENCH_VIEW`(預設 `leon`)的 herdr,程式在本機執行,該機器的 hc 要能以 `$MLEBENCH_SELF`(預設 `mac-m1`)連回本機。hc terminal 名稱為 `ml-<比賽>`。
+- 觀察用的 workspace 開在 Supervisor 所在的本機(herdr 上的機器 `$MLEBENCH_SELF`,預設 `mac-m1`):本機沒有自己的 herdr server,由 `$MLEBENCH_SERVER`(預設 `leon`)的 herdr 以 `--machine` 開,pane 直接是本機的 shell。這是 debug 用的畫面;各任務的 worktree workspace 仍由 pi-supervisor 開在 Worker 所在的機器。hc terminal 名稱為 `ml-<比賽>`。
 - 與 DevEval(`bench/deveval/`)互不相依;兩者都只借用 `bench/webgen/` 的 `watch.sh` 與 `status_line.py` 顯示 log 和進度。
