@@ -77,16 +77,17 @@ export async function labelMachine(name, patch, path = overridesFile()) {
 // "hub" is for a machine that reaches the shared repository at a different address than origin, such as the host that stores it.
 export async function discoverMachines({ hc, refresh = false, now = Date.now,
   cachePath = join(homedir(), '.local', 'state', 'pi-supervisor', 'machines.json'),
-  overridesPath = overridesFile(), maxAgeMs = 24 * 3600_000 }) {
+  overridesPath = overridesFile(), maxAgeMs = 24 * 3600_000, localOnly = false }) {
   const cache = await readJson(cachePath, {});
   const overrides = await readJson(overridesPath, {});
-  const known = [{ name: LOCAL }, ...(await hc.machines()).filter(row => row.name !== LOCAL)];
+  // In local mode only this machine is looked at, and it works even when machines.json sets it aside.
+  const known = localOnly ? [{ name: LOCAL }] : [{ name: LOCAL }, ...(await hc.machines()).filter(row => row.name !== LOCAL)];
   const machines = await Promise.all(known.map(async ({ name, target, via }) => {
     const extra = overrides[name] ?? {};
     const base = { name, slots: Number.isInteger(extra.slots) && extra.slots > 0 ? extra.slots : 1,
       ...(extra.notes ? { notes: String(extra.notes) } : {}), ...(typeof extra.hub === 'string' && extra.hub ? { hub: extra.hub } : {}), tags: Array.isArray(extra.tags) ? extra.tags.map(String) : [] };
     if (target && !via) base.target = target;
-    if (extra.disabled) return { ...base, usable: false, reason: 'marked as not taking work' };
+    if (extra.disabled && !localOnly) return { ...base, usable: false, reason: 'marked as not taking work' };
     // A machine takes work only once the operator has said what it is for.
     if (name !== LOCAL && !base.tags.length && !base.notes) {
       return { ...base, usable: false, reason: `not labelled yet: pi-supervisor machine set ${name} --tags <a,b> --notes "<what it is for>"` };

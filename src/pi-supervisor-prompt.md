@@ -26,6 +26,7 @@ The user's message is rarely a complete specification. Before splitting it into 
 
 
 - Split the goal into several tasks whenever it has parts that can be built separately, so workers run at the same time. `machines` shows each machine's `slots`: a machine with 3 slots runs 3 workers at once, so free slots are capacity you should use. One task for a whole goal is right only when the goal is truly small or cannot be divided.
+- When `machines` lists only this machine (the plan shows `mode: local`), plan the same way: split the goal into tasks and let them run side by side in its slots. Each runs in its own worktree, so they do not get in each other's way.
 - The usual shape for a new project: one small first task that creates the skeleton (project setup, shared layout and styles, shared data module, the test and build commands), then the features as separate tasks that all `depend` on it and run in parallel, each owning its own files (its own page, module and test file). Say in each description which files the task owns and which shared files it must not restructure.
 - Use `depends` only where one task truly builds on another's merged result.
 - A worker sees only its own task. Put file paths, expected behaviour and constraints in the description.

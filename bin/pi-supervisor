@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +16,9 @@ machine and every machine in \`hc machine ls\`, verifies each result and merges 
 the psv/integration branch. Run it again later to continue the same plan.
 
   --new      start a fresh conversation (the plan and its progress are kept)
+  --local[=N]  work on this machine only: the plan is split up the same way and up to N workers (default: half the
+             cores, 2 to 4) run side by side, each in its own worktree. The folder remembers it; --no-local goes back
+             to every machine
   status     print the plan, running workers and budgets as JSON, then exit
   reset      forget the goal, plan and all progress for this folder, on every machine (--yes skips the question)
 
@@ -160,7 +163,9 @@ Your own branches and files are kept. Branches already pushed to origin are not 
 if (args[0] === 'status') {
   const { createHc } = await import(join(source, 'hc.mjs'));
   const { createEngine } = await import(join(source, 'supervisor-engine.mjs'));
-  try { console.log(JSON.stringify(await (await createEngine({ repo, hc: createHc() })).status(), null, 2)); }
+  let config = {};
+  try { config = { local: JSON.parse(readFileSync(join(repo, '.pi-supervisor', 'local.json'), 'utf8')) }; } catch { /* every machine */ }
+  try { console.log(JSON.stringify(await (await createEngine({ repo, hc: createHc(), config })).status(), null, 2)); }
   catch (error) { fail(error.message); }
   process.exit(0);
 }
@@ -170,7 +175,21 @@ const split = args.indexOf('--');
 const own = split < 0 ? args : args.slice(0, split);
 const passthrough = split < 0 ? [] : args.slice(split + 1);
 const fresh = own.includes('--new');
-const goal = own.filter(arg => arg !== '--new').join(' ').trim();
+const flag = arg => arg === '--new' || arg === '--local' || arg === '--no-local' || arg.startsWith('--local=');
+const goal = own.filter(arg => !flag(arg)).join(' ').trim();
+
+// Local mode is a property of the run, kept in .pi-supervisor/local.json until --no-local or reset.
+const localFile = join(repo, '.pi-supervisor', 'local.json');
+const localArg = own.find(arg => arg === '--local' || arg.startsWith('--local='));
+mkdirSync(join(repo, '.pi-supervisor'), { recursive: true });
+if (own.includes('--no-local')) rmSync(localFile, { force: true });
+else if (localArg) {
+  const slots = localArg.includes('=') ? Number(localArg.split('=')[1]) : undefined;
+  if (slots !== undefined && !(Number.isInteger(slots) && slots > 0)) fail('--local=N takes a positive whole number of workers');
+  writeFileSync(localFile, JSON.stringify(slots ? { slots } : {}) + '\n');
+}
+const local = (() => { try { return JSON.parse(readFileSync(localFile, 'utf8')); } catch { return undefined; } })();
+if (local) console.error(`pi-supervisor: local mode, ${local.slots ? `up to ${local.slots}` : 'several'} workers on this machine (--no-local for every machine)`);
 
 // The conversation lives beside the plan, so a later run in this repository continues it.
 const sessions = join(repo, '.pi-supervisor', 'sessions');
@@ -191,7 +210,7 @@ const child = spawn('pi', [
   ...model,
   ...passthrough,
   ...(goal ? [goal] : []),
-], { cwd: repo, stdio: 'inherit', env: { ...process.env, PI_SUPERVISOR_REPO: repo } });
+], { cwd: repo, stdio: 'inherit', env: { ...process.env, PI_SUPERVISOR_REPO: repo, ...(local ? { PI_SUPERVISOR_LOCAL: String(local.slots ?? '') } : {}) } });
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal));
 child.on('error', error => fail(error.message));
 child.on('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)));

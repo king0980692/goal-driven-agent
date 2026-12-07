@@ -61,7 +61,7 @@ function localHc() {
   };
 }
 
-function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers, shared, maxFileMb } = {}) {
+function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers, shared, maxFileMb, local: localMode } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'psv-test-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'project');
@@ -76,7 +76,7 @@ function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers, shared, m
   const local = { name: LOCAL, usable: true, slots: 4, cpus: 8, agents: ['fake'], tags: ['macos', 'fake'] };
   const open = () => createEngine({
     repo, hc, workspaces, discover: async () => machines ?? [local],
-    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets, minFreeGb, tiers, maxFileMb,
+    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets, minFreeGb, tiers, maxFileMb, local: localMode,
       ...(shared ? { shared: { machine: LOCAL, root: join(root, 'shared') } } : {}) },
   });
   return { root, repo, hc, open };
@@ -556,4 +556,24 @@ test('a retry never gets less time than an earlier attempt, and one after a time
   assert.equal(second.running[0].tier, 'tough');
   assert.equal(second.running[0].limitMinutes, 1);
   await engine.collect({ waitSeconds: 30 });
+});
+
+test('in local mode every task runs on this machine, several at once, with a shared folder here', async t => {
+  const here = { name: LOCAL, usable: true, slots: 1, cpus: 8, agents: ['fake'], tags: ['macos', 'fake'] };
+  const remote = { name: 'big', usable: true, slots: 8, cpus: 64, agents: ['fake'], tags: ['linux', 'fake'], target: 'big' };
+  const { open, hc } = fixture(t, { machines: [here, remote], local: { slots: 3 } });
+  const engine = await open();
+  assert.deepEqual((await engine.machines()).map(row => [row.name, row.slots]), [[LOCAL, 3]]);
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1'), taskOf('T2'), taskOf('T3'), taskOf('T4', { depends: ['T1'] })] });
+  const started = await engine.dispatch();
+  assert.deepEqual(started.dispatched.map(row => row.machine), [LOCAL, LOCAL, LOCAL]);
+  assert.match(started.mode, /^local/u);
+  assert.ok(hc.started.every(({ argv }) => argv.some(word => word.startsWith('PSV_SHARED=') && word.includes('psv-shared'))));
+  await engine.collect({ waitSeconds: 30 });
+  await engine.collect({ waitSeconds: 30 });
+  await engine.collect({ waitSeconds: 30 });
+  const next = await engine.dispatch();
+  assert.deepEqual(next.dispatched.map(row => [row.taskId, row.machine]), [['T4', LOCAL]]);
+  await engine.collect({ waitSeconds: 30 });
+  assert.equal((await engine.status()).complete, true);
 });

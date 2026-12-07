@@ -139,10 +139,19 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // Large files go to a shared folder instead of git (config.json shared: { machine, root, ssh }). The folder lives on one
   // machine; every other machine keeps a copy at the same path under its home, filled with rsync over ssh before a worker
   // starts, and sends back the folder of a task it finished. Each task writes only into its own subfolder.
-  const shared = config.shared?.machine ? {
-    machine: config.shared.machine,
-    path: `${String(config.shared.root ?? 'psv-shared').replace(/\/+$/u, '')}/${projectKeyOf(repo)}`,
-    ssh: config.shared.ssh,
+  // Local mode (pi-supervisor --local): every worker runs on this machine, side by side in its own worktree, and the
+  // shared folder is a plain folder here. config.local.slots says how many at once.
+  const localOnly = config.local ? { slots: Number.isInteger(config.local.slots) && config.local.slots > 0 ? config.local.slots : undefined } : undefined;
+  const findMachines = async options => {
+    const found = await discover({ ...options, localOnly: Boolean(localOnly) });
+    if (!localOnly) return found;
+    return found.filter(machine => machine.name === LOCAL).map(machine => ({ ...machine,
+      slots: localOnly.slots ?? Math.max(2, Math.min(4, Math.floor((machine.cpus || 4) / 2))) }));
+  };
+  const shared = localOnly || config.shared?.machine ? {
+    machine: localOnly ? LOCAL : config.shared.machine,
+    path: `${String(config.shared?.root ?? 'psv-shared').replace(/\/+$/u, '')}/${projectKeyOf(repo)}`,
+    ssh: localOnly ? undefined : config.shared?.ssh,
   } : undefined;
   // The folder in a shell command on the machine: a relative root is under the home folder.
   const sharedDir = () => shared.path.startsWith('/') ? shq(shared.path) : `"$HOME"/${shq(shared.path)}`;
@@ -514,7 +523,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // Linux, a tool). The merged commit travels there through the machine's repository copy; the worker's own checkout
   // is not used. The command's exit code decides, as it does locally.
   async function checkOn(row, attempt, merged) {
-    const machine = (await discover({ hc, now })).find(candidate => candidate.name === attempt.machine);
+    const machine = (await findMachines({ hc, now })).find(candidate => candidate.name === attempt.machine);
     if (!machine) return { code: 1, stdout: '', stderr: `${attempt.machine} is no longer in hc` };
     const { worker: hub, supervisor: pushTo } = route(machine);
     const ref = `refs/heads/psv-verify/${state.runId}/${row.id}-a${attempt.number}`;
@@ -665,6 +674,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       ...(state.unusable && Object.keys(state.unusable).length ? { unusableAgents: state.unusable } : {}),
       ...(shared ? { sharedFolder: `${shared.path} on ${shared.machine}, copied to each worker's machine; a task writes large files to $PSV_SHARED/<task id>/` } : {}),
       maxFileMb,
+      ...(localOnly ? { mode: 'local: every task runs on this machine, several at once' } : {}),
       integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
       tasks: state.tasks.map(row => ({ id: row.id, title: row.title, status: row.status, depends: row.depends, needs: row.needs,
         ...(row.agent ? { agent: row.agent } : {}), ...(row.tier ? { tier: row.tier } : {}),
@@ -696,7 +706,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }),
 
     machines: ({ refresh = false } = {}) => exclusive(async () => {
-      const machines = await discover({ hc, refresh, now });
+      const machines = await findMachines({ hc, refresh, now });
       // Other machines reach the shared folder over ssh at the holder's own address, unless config.json names one.
       if (shared && !shared.ssh) sharedTarget = machines.find(candidate => candidate.name === shared.machine)?.target ?? shared.machine;
       return machines.map(({ path, ...machine }) => ({ ...machine, agents: (machine.agents ?? []).filter(allowed), running: running().filter(attempt => attempt.machine === machine.name).length,
@@ -712,7 +722,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       requireThat(taskId === undefined || rows[0], 'UNKNOWN_TASK', `No task ${taskId}`);
       if (taskId !== undefined) requireThat(ready(rows[0]), 'NOT_READY',
         `${taskId} is ${rows[0].status}${rows[0].status === 'pending' ? ' and waits for ' + rows[0].depends.filter(id => task(id)?.status !== 'done').join(', ') : ''}`);
-      const machines = await discover({ hc, now });
+      const machines = await findMachines({ hc, now });
       await ensureIntegration();
       const dispatched = [];
       const skipped = [];

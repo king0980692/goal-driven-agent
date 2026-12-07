@@ -82,6 +82,8 @@ export default async function (pi) {
   const config = await readFile(join(homedir(), '.config', 'pi-supervisor', 'config.json'), 'utf8').then(JSON.parse, () => ({}));
   // Each task gets its own herdr workspace on the worker's machine; "workspaces": false turns that off.
   const hc = createHc({ binary: process.env.PI_SUPERVISOR_HC || 'hc' });
+  // pi-supervisor --local passes how many workers this machine runs at once ("" for the default).
+  if (process.env.PI_SUPERVISOR_LOCAL !== undefined) config.local = { slots: Number(process.env.PI_SUPERVISOR_LOCAL) || undefined };
   const engine = await createEngine({ repo, hc, config,
     workspaces: config.workspaces === false ? undefined : createWorkspaces({ hc }) });
 
