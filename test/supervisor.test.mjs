@@ -450,3 +450,14 @@ test('each tier runs its own agent, and a tier whose agent no machine has falls 
   assert.match(started.skipped.find(row => row.taskId === 'T3').reason, /agent agy is not installed/u);
   await engine.collect({ waitSeconds: 30 });
 });
+
+test('a tier with several agent and model choices spreads its tasks across them', async t => {
+  const { open } = fixture(t, { tiers: { medium: { choices: [{ agent: 'fake', model: 'one' }, { agent: 'other', model: 'two', attemptMinutes: 9 }] } } });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1'), taskOf('T2'), taskOf('T3')] });
+  const started = await engine.dispatch();
+  const used = started.running.map(row => `${row.agent}/${row.model}`).sort();
+  assert.deepEqual(used, ['fake/one', 'fake/one', 'other/two']);
+  assert.deepEqual(started.running.filter(row => row.agent === 'other').map(row => row.limitMinutes), [9]);
+  await engine.collect({ waitSeconds: 30 });
+});

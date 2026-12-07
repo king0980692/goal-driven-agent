@@ -53,6 +53,9 @@ export const STARTUP_SCREENS = Object.freeze([
   { match: /Do you trust the (files|contents) in this (folder|directory)/iu, keys: ['enter'] },
   { match: /Sign in with ChatGPT|Select login method|Please run \/login|Sign in with Google|How would you like to authenticate|No models available|paste the authorization code|Please sign in to/iu,
     fail: 'is not signed in' },
+  // An agent that refuses its own configuration or the model it was given will not get better by retrying the task.
+  { match: /Error loading config|invalid model selection|is not recognized as a known model/iu,
+    fail: 'cannot start: its configuration or the model it was given is rejected' },
   // A spent quota is not permanent: the agent is set aside for an hour instead of for good.
   { match: /usage limit has been reached|hit your usage limit|usage limit reached|rate limit exceeded/iu,
     fail: 'has reached its usage limit', forMinutes: 60 },
@@ -81,14 +84,29 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // A configured `prefer` list is also the whole set of agents workers may use; without one, any known agent will do.
   const prefer = config.prefer ?? KNOWN_AGENTS;
   // Agents the operator named for a tier are allowed as well, even when `prefer` leaves them out.
-  const allowed = name => !config.prefer || config.prefer.includes(name) || TIERS.some(tier => config.tiers?.[tier]?.agent === name);
+  const allowed = name => !config.prefer || config.prefer.includes(name) || TIERS.some(tier => tiers[tier].choices.some(choice => choice.agent === name));
   const agentCommands = { ...DEFAULT_AGENT_COMMANDS, ...config.agents };
   // Where worker checkouts live on each machine. The default is expanded by that machine's shell.
   const startupMs = config.startupMs ?? 4000;
-  const tiers = Object.fromEntries(TIERS.map(name => [name, {
-    attemptMinutes: name === DEFAULT_TIER ? budgets.attemptMinutes : DEFAULT_TIER_MINUTES[name],
-    ...config.tiers?.[name],
-  }]));
+  // A tier offers one or more agent/model choices: tiers.<tier>.choices, or a single tiers.<tier>.agent and .model. A choice
+  // without an agent leaves it to `prefer`; a choice's own attemptMinutes overrides the tier's.
+  const tiers = Object.fromEntries(TIERS.map(name => {
+    const { choices, agent, model, ...rest } = config.tiers?.[name] ?? {};
+    return [name, {
+      attemptMinutes: name === DEFAULT_TIER ? budgets.attemptMinutes : DEFAULT_TIER_MINUTES[name],
+      ...rest,
+      choices: choices?.length ? choices.map(({ agent, model, attemptMinutes }) => ({ agent, model, attemptMinutes })) : [{ agent, model }],
+    }];
+  }));
+  // The choices of a tier to try for one task. Several choices share the work: the one with the fewest workers running goes
+  // first, the listed order breaking ties. An agent named by the task or the caller is the only choice, with the tier's model
+  // for it when the tier lists that agent.
+  const choicesOf = (tier, fixed) => {
+    if (fixed) return [tiers[tier].choices.find(choice => choice.agent === fixed) ?? { agent: fixed }];
+    const using = choice => running().filter(attempt => attempt.tier === tier && attempt.agent === choice.agent && (attempt.model ?? undefined) === choice.model).length;
+    return tiers[tier].choices.map((choice, index) => ({ choice, index, load: using(choice) }))
+      .sort((a, b) => a.load - b.load || a.index - b.index).map(entry => entry.choice);
+  };
   // The tier the next attempt of a task runs at: the Supervisor's choice, raised by failures, never lowered by a later plan.
   const tierOf = row => TIERS[Math.min(TIERS.length - 1, Math.max(TIERS.indexOf(row.tier ?? DEFAULT_TIER), row.floor ?? 0))];
   const limitOf = attempt => attempt.limitMinutes ?? budgets.attemptMinutes;
@@ -334,7 +352,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     ].join('\n');
   }
 
-  async function startAttempt(row, { machine, agent }, tier) {
+  async function startAttempt(row, { machine, agent }, tier, option = {}) {
     const number = state.attempts.filter(attempt => attempt.taskId === row.id).length + 1;
     const slug = row.id.toLowerCase().replace(/[^a-z0-9_-]/gu, '-').slice(0, 18);
     const branch = `psv/${state.runId}/${row.id}-a${number}`;
@@ -371,9 +389,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       `Could not prepare a worktree on ${machine.name}: ${tail(prepared.stderr || prepared.stdout, 400)}`);
     const worktree = prepared.stdout.trim().split('\n').at(-1);
     // The worker gets the machine's login PATH so the agent and the project's own tools are found.
-    // The tier's model belongs to the tier's agent; an agent named by the task or the dispatch call keeps its own model.
-    const { model: tierModel, agent: tierAgent, attemptMinutes: limitMinutes } = tiers[tier];
-    const model = !tierAgent || tierAgent === agent ? tierModel : undefined;
+    // The choice's model belongs to the choice's agent; any other agent keeps the model of its own command.
+    const limitMinutes = option.attemptMinutes ?? tiers[tier].attemptMinutes;
+    const model = !option.agent || option.agent === agent ? option.model : undefined;
     const argv = [...(machine.path ? ['env', `PATH=${machine.path}`] : []), ...withModel(agentCommands[agent] ?? [agent], model), workerPrompt(row, branch)];
     const started = await hc.start({ machine: machine.name, name: `psv-${state.runId}-${slug}-a${number}`, cwd: worktree, argv,
       // herdr shows every new agent terminal as a tab in whatever workspace the user has focused; this label keeps
@@ -533,7 +551,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         ...(['pending', 'failed'].includes(row.status) && tierOf(row) !== (row.tier ?? DEFAULT_TIER) ? { nextTier: tierOf(row) } : {}),
         verify: row.verify, attemptsUsed: row.attemptsUsed ?? 0,
         ...(ready(row) ? { ready: true } : {}), ...(row.note ? { note: row.note } : {}) })),
-      running: running().map(({ taskId, machine, agent, tier, model, terminal, startedAt }) => ({ taskId, machine, agent, ...(tier ? { tier } : {}), ...(model ? { model } : {}), terminal,
+      running: running().map(({ taskId, machine, agent, tier, model, limitMinutes, terminal, startedAt }) => ({ taskId, machine, agent, ...(tier ? { tier } : {}), ...(model ? { model } : {}), ...(limitMinutes ? { limitMinutes } : {}), terminal,
         minutes: Math.round((now() - startedAt) / 60_000) })),
       budgets: { ...budgets, dispatchesUsed: state.counters.dispatches, replansUsed: state.counters.replans,
         minutesUsed: workerMinutes() },
@@ -585,23 +603,29 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         const tried = [];
         let placed = false;
         for (const tier of fixed ? [tierOf(row)] : TIERS.slice(TIERS.indexOf(tierOf(row)))) {
-          // An agent that turns out to be unusable is remembered, so the next choice falls on another agent or machine.
-          for (;;) {
-            const { choice, reasons } = chooseMachine(row, machines, machine, fixed ?? tiers[tier].agent);
-            if (!choice) { tried.push(`${tier}: ${reasons.join('; ') || `no machine named ${machine}`}`); break; }
-            try {
-              const attempt = await startAttempt(row, choice, tier);
-              dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, tier: attempt.tier, terminal: attempt.terminal, branch: attempt.branch });
-              placed = true;
-              break;
-            } catch (error) {
-              if (error.code === 'AGENT_UNUSABLE') continue;
-              tried.push(`${tier}: ${error.message}`);
-              break;
+          const tierTried = [];
+          for (const option of choicesOf(tier, fixed)) {
+            const label = option.agent ? `${tier} ${option.agent}` : tier;
+            // An agent that turns out to be unusable is remembered, so the next choice falls on another agent or machine.
+            for (;;) {
+              const { choice, reasons } = chooseMachine(row, machines, machine, option.agent);
+              if (!choice) { tierTried.push(`${label}: ${reasons.join('; ') || `no machine named ${machine}`}`); break; }
+              try {
+                const attempt = await startAttempt(row, choice, tier, option);
+                dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, tier: attempt.tier, terminal: attempt.terminal, branch: attempt.branch });
+                placed = true;
+                break;
+              } catch (error) {
+                if (error.code === 'AGENT_UNUSABLE') continue;
+                tierTried.push(`${label}: ${error.message}`);
+                break;
+              }
             }
+            if (placed) break;
           }
-          // A machine that can run this tier's agent but has no room yet: wait for it rather than spend a stronger tier.
-          if (placed || /: busy\b|GB free/u.test(tried.at(-1) ?? '')) break;
+          tried.push(...tierTried);
+          // A machine that can run one of this tier's agents but has no room yet: wait for it rather than spend a stronger tier.
+          if (placed || tierTried.some(reason => /: busy\b|GB free/u.test(reason))) break;
         }
         if (!placed) skipped.push({ taskId: row.id, reason: tried.join(' | ') });
       }

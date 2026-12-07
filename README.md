@@ -40,17 +40,22 @@ repo 有 `origin` 時,所有機器都從 `origin` 取得程式碼並推回分支
   "budgets": { "maxDispatches": 40, "maxMinutes": 480 },
   "minFreeGb": 5,
   "tiers": {
-    "lightest": { "agent": "agy",     "model": "gpt-oss-120b",             "attemptMinutes": 15 },
-    "light":    { "agent": "pi-bolt", "model": "magpie/codex/gpt-6.2-sol", "attemptMinutes": 30 },
-    "medium":   { "agent": "claude",  "model": "claude-opus-5-5",          "attemptMinutes": 60 },
-    "tough":    { "agent": "claude",  "model": "claude-fable-5-2",         "attemptMinutes": 120 }
+    "lightest": { "agent": "agy", "attemptMinutes": 15 },
+    "light":    { "agent": "claude", "model": "claude-sonnet-4-5", "attemptMinutes": 30 },
+    "medium":   { "attemptMinutes": 60, "choices": [
+      { "agent": "codex",   "model": "gpt-6.2-sol" },
+      { "agent": "claude",  "model": "claude-opus-5-5" },
+      { "agent": "pi-bolt", "model": "magpie/codex/gpt-6.2-sol" } ] },
+    "tough":    { "choices": [
+      { "agent": "claude", "model": "claude-fable-5-2", "attemptMinutes": 30 },
+      { "agent": "claude", "model": "claude-opus-5-5",  "attemptMinutes": 120 } ] }
   }
 }
 ```
 
 `model` 是 Supervisor 本身用的 Pi 模型,未設定時用 Pi 的預設;`pi-supervisor -- --model X` 可單次覆寫。範例中的 `magpie/...` 經由 magpie gateway,一個 Codex 帳號額度用完會自動換下一個。`agents` 覆寫各 agent 的啟動指令,任務內容會附加為最後一個參數。設定了 `prefer` 時,Worker 只會使用清單內的 agent,依序選用;未列出的名稱直接當作程式或 `hc` template 名稱。預設值讓 `claude`、`codex`、`pi`、`pi-bolt`、`agy`、`gemini`、`opencode` 以關閉所有權限詢問的方式執行,因為無人值守時 agent 不能停下來等人回答。Worker 因此擁有該機器上執行帳號的全部權限。
 
-Supervisor 依任務難度為每個任務標 `tier`(由輕到重 `lightest`、`light`、`medium`、`tough`,未標為 `medium`,也是最常用的一級)。每一級在 `tiers` 設定 Worker 的 agent、模型與單次時間上限:模型以 `--model` 傳給該級的 agent(取代 agent 指令中原有的 `--model`);沒設 `agent` 就依 `prefer` 選,沒設 `model` 就用 agent 指令本身的模型;未設 `attemptMinutes` 時 lightest 15 分鐘、light 30 分鐘、medium 用 `budgets.attemptMinutes`、tough 120 分鐘。`tiers` 指定的 agent 即使不在 `prefer` 也可使用。若沒有任何機器能跑某一級的 agent(未安裝、未登入、額度用完),任務直接改用上一級;若只是機器忙碌或磁碟不足,則等待而不升級。任務本身指定了 `agent` 時固定用它,仍套用該級的時間上限,但模型只在它就是該級的 agent 時才換。任務失敗一次,下一次嘗試就升一級(最高 tough);之後重寫計畫也不會把它降回去。
+Supervisor 依任務難度為每個任務標 `tier`(由輕到重 `lightest`、`light`、`medium`、`tough`,未標為 `medium`,也是最常用的一級)。每一級在 `tiers` 設定 Worker 的 agent、模型與單次時間上限:模型以 `--model` 傳給該級的 agent(取代 agent 指令中原有的 `--model`);沒設 `agent` 就依 `prefer` 選,沒設 `model` 就用 agent 指令本身的模型;未設 `attemptMinutes` 時 lightest 15 分鐘、light 30 分鐘、medium 用 `budgets.attemptMinutes`、tough 120 分鐘。一級也可以用 `choices` 列出多組 agent/模型(每組可另設 `attemptMinutes`),同一級的任務會分散到這幾組:目前執行中最少的那組優先,同數時依列出順序。`tiers` 指定的 agent 即使不在 `prefer` 也可使用。Agent 若拒絕自己的設定檔或給它的模型,該機器上的這個 agent 會被標為不可用,改用其他選擇。若沒有任何機器能跑某一級的 agent(未安裝、未登入、額度用完),任務直接改用上一級;若只是機器忙碌或磁碟不足,則等待而不升級。任務本身指定了 `agent` 時固定用它,仍套用該級的時間上限,但模型只在它就是該級的 agent 時才換。任務失敗一次,下一次嘗試就升一級(最高 tough);之後重寫計畫也不會把它降回去。
 
 派工前會檢查該機器工作資料夾所在磁碟的剩餘空間,少於 `minFreeGb`(預設 5 GB)時不派到那台,改派其他機器,也不會用掉任務的嘗試次數;15 分鐘後再重新檢查。
 
