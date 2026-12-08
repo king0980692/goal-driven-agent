@@ -95,7 +95,8 @@ junk = sorted(p for p in own if re.search(r"(^|/)(node_modules|dist|build|\.venv
 big = sorted(p for p, s in own.items() if s > 1_000_000)
 readme = open(os.path.join(work, "README.md"), encoding="utf-8", errors="replace").read() if os.path.exists(os.path.join(work, "README.md")) else ""
 test_log = open(os.path.join(out, "test.log"), errors="replace").read() if os.path.exists(os.path.join(out, "test.log")) else ""
-test_files = sorted(p for p in own if re.search(r"(^|/)(tests?|__tests__)/|[._-](test|spec)\.[a-z]+$|(^|/)test_[^/]+\.py$", p))
+is_test = lambda p: bool(re.search(r"(^|/)(tests?|__tests__)/|[._-](test|spec)\.[a-z]+$|(^|/)test_[^/]+\.py$", p))
+test_files = sorted(p for p in own if is_test(p))
 def separation():
     """Backend and frontend live in their own top-level directories, and no frontend file imports backend code."""
     tops = {p.split("/")[0] for p in own if "/" in p}
@@ -132,11 +133,36 @@ if os.path.exists(numstat):
                          "linesAdded": sum(r[0] for r in rows), "linesDeleted": sum(r[1] for r in rows),
                          "existingLinesDeleted": sum(r[1] for r in existing),
                          "existingFiles": sorted(f"{r[2]} +{r[0]} -{r[1]}" for r in existing)}
+    # New tests appended to a test file that already existed instead of a file of their own (more than 20 lines).
+    summary["change"]["testsAppendedToExisting"] = sorted(f"{r[2]} +{r[0]}" for r in existing if is_test(r[2]) and r[0] > 20)
+# Structure, for comparing runs by numbers: helpers that several test files each define for themselves (copy-pasted
+# rather than shared), and the largest source file (a feature bolted into an existing file makes it grow).
+import re
+copies, sizes = {}, []
+for dirpath, dirs, files in os.walk(work):
+    dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "acceptance", "data", "dist", "build")]
+    for f in files:
+        path = os.path.join(dirpath, f); rel = os.path.relpath(path, work)
+        if not re.search(r"\.(m?js|cjs|ts|tsx|jsx|py|html|css)$", f): continue
+        text = open(path, encoding="utf-8", errors="replace").read()
+        if is_test(rel):
+            for name in set(re.findall(r"^(?:export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|^class\s+([A-Za-z_$][\w$]*)", text, re.M)):
+                copies.setdefault(next(n for n in name if n), []).append(rel)
+        else:
+            sizes.append((text.count("\n"), rel))
+dup = {n: sorted(fs) for n, fs in copies.items() if len(fs) > 1}
+sizes.sort(reverse=True)
+summary["structure"] = {"testHelpersDefinedInSeveralFiles": len(dup), "maxCopiesOfOneHelper": max((len(v) for v in dup.values()), default=0),
+                        "duplicatedHelpers": {n: v for n, v in sorted(dup.items(), key=lambda kv: -len(kv[1]))[:12]},
+                        "largestSourceFiles": [f"{p} {n}" for n, p in sizes[:3]]}
 json.dump(summary, open(os.path.join(out, "summary.json"), "w"), indent=2, ensure_ascii=False)
 print("handover:", "  ".join(f"{'ok' if c['ok'] else 'NO'} {k}" for k, c in checks.items()))
 if "change" in summary:
     c = summary["change"]
     print(f"change: {c['filesChanged']} files ({c['newFiles']} new, {c['existingFilesChanged']} existing), +{c['linesAdded']} -{c['linesDeleted']}")
+    if c["testsAppendedToExisting"]: print("  tests appended to existing test files:", ", ".join(c["testsAppendedToExisting"]))
+st = summary["structure"]
+print(f"structure: {st['testHelpersDefinedInSeveralFiles']} test helpers defined in several files (max {st['maxCopiesOfOneHelper']} copies); largest source files: {', '.join(st['largestSourceFiles'])}")
 for r in summary.get("requirements", []):
     print(f"{r['status'].upper():8} {r['id']:5} {r['title']}  ({r['passed']}/{r['passed'] + r['failed']})")
     for f in r["failures"]:
