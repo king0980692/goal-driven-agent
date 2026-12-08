@@ -55,7 +55,9 @@ status=0
 # ./test.sh when there is one, otherwise the root package.json's test script.
 test_status=missing test_command=
 if [ -f "$work/test.sh" ]; then test_command="./test.sh"
-elif [ -f "$work/package.json" ] && python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("scripts",{}).get("test") else 1)' "$work/package.json"; then test_command="npm test"; fi
+elif [ -f "$work/package.json" ] && python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("scripts",{}).get("test") else 1)' "$work/package.json"; then test_command="npm test"
+# Otherwise a `node --test ...` command the README documents (the first one, without any trailing comment).
+elif [ -f "$work/README.md" ]; then test_command=$(sed -nE 's/^[[:space:]]*(node --test[^#`]*).*/\1/p' "$work/README.md" | head -1 | sed -E 's/[[:space:]]+$//'); fi
 if [ -n "$test_command" ]; then
   test_status=0
   # shellcheck disable=SC2086
@@ -110,7 +112,7 @@ def separation():
     return {"ok": ok, "detail": f"backend dirs {back or 'none'}, frontend dirs {front or 'none'}, {len(leaks)} frontend files importing backend code", "files": leaks[:20]}
 
 checks = {
-    "ownTestsPass": {"ok": test_status == "0", "detail": "no ./test.sh and no npm test script" if test_status == "missing" else f"{test_command} exited {test_status}", "logTail": test_log[-1500:] if test_status not in ("0", "missing") else None},
+    "ownTestsPass": {"ok": test_status == "0", "detail": "no ./test.sh, no npm test script and no node --test command in README.md" if test_status == "missing" else f"{test_command} exited {test_status}", "logTail": test_log[-1500:] if test_status not in ("0", "missing") else None},
     "ownTestFiles": {"ok": len(test_files) > 0, "detail": f"{len(test_files)} test files outside acceptance/", "files": test_files[:40]},
     "readme": {"ok": len(readme) >= 400 and "serve.sh" in readme and bool(test_command) and test_command.lstrip("./") in readme, "detail": f"README.md {len(readme)} chars; mentions serve.sh: {'serve.sh' in readme}, the test command ({test_command or 'none'}): {bool(test_command) and test_command.lstrip('./') in readme}"},
     "gitignore": {"ok": ".gitignore" in files, "detail": ".gitignore present" if ".gitignore" in files else "no .gitignore"},
