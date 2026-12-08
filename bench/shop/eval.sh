@@ -94,13 +94,28 @@ big = sorted(p for p, s in own.items() if s > 1_000_000)
 readme = open(os.path.join(work, "README.md"), encoding="utf-8", errors="replace").read() if os.path.exists(os.path.join(work, "README.md")) else ""
 test_log = open(os.path.join(out, "test.log"), errors="replace").read() if os.path.exists(os.path.join(out, "test.log")) else ""
 test_files = sorted(p for p in own if re.search(r"(^|/)(tests?|__tests__)/|[._-](test|spec)\.[a-z]+$|(^|/)test_[^/]+\.py$", p))
+def separation():
+    """Backend and frontend live in their own top-level directories, and no frontend file imports backend code."""
+    tops = {p.split("/")[0] for p in own if "/" in p}
+    back = sorted(d for d in tops if re.search(r"back|server|api", d, re.I))
+    front = sorted(d for d in tops if re.search(r"front|web|client|ui", d, re.I))
+    leaks = []
+    for d in front:
+        for p in own:
+            if p.startswith(d + "/") and re.search(r"\.(m?js|ts|jsx|tsx|vue|svelte|py)$", p):
+                text = open(os.path.join(work, p), errors="replace").read()
+                if any(re.search(r"(import|require)[^\n]*['\"][^'\"]*\b" + re.escape(b) + r"/", text) for b in back):
+                    leaks.append(p)
+    ok = bool(back) and bool(front) and not leaks
+    return {"ok": ok, "detail": f"backend dirs {back or 'none'}, frontend dirs {front or 'none'}, {len(leaks)} frontend files importing backend code", "files": leaks[:20]}
+
 checks = {
     "ownTestsPass": {"ok": test_status == "0", "detail": "no ./test.sh and no npm test script" if test_status == "missing" else f"{test_command} exited {test_status}", "logTail": test_log[-1500:] if test_status not in ("0", "missing") else None},
     "ownTestFiles": {"ok": len(test_files) > 0, "detail": f"{len(test_files)} test files outside acceptance/", "files": test_files[:40]},
     "readme": {"ok": len(readme) >= 400 and "serve.sh" in readme and bool(test_command) and test_command.lstrip("./") in readme, "detail": f"README.md {len(readme)} chars; mentions serve.sh: {'serve.sh' in readme}, the test command ({test_command or 'none'}): {bool(test_command) and test_command.lstrip('./') in readme}"},
     "gitignore": {"ok": ".gitignore" in files, "detail": ".gitignore present" if ".gitignore" in files else "no .gitignore"},
     "noCommittedJunk": {"ok": not junk and not big, "detail": f"{len(junk)} dependency/build/data files, {len(big)} files over 1 MB", "files": (junk + big)[:40]},
-    "separateFrontendBackend": {"ok": len({p.split('/')[0] for p in own if '/' in p and re.search(r'(^|/)(package\.json|pyproject\.toml|requirements\.txt|go\.mod|Cargo\.toml)$', p)}) >= 2, "detail": "dependency manifests in at least two top-level directories"},
+    "separateFrontendBackend": separation(),
 }
 summary["handover"] = {"passed": sum(c["ok"] for c in checks.values()), "total": len(checks), "checks": checks}
 # A change request: how much existing code the change had to touch. Small, focused changes to existing files and new
