@@ -100,6 +100,38 @@ test('only the launch receipt for the current hc program can be live', async t =
   assert.equal(probes, 0);
 });
 
+test('discovers live Projects from one Supervisor runs directory without Project IDs in configuration', async t => {
+  const f = await fixture(t);
+  const runsRoot = join(f.root, 'runs');
+  const states = new Map();
+  for (const name of ['spooky', 'spaceship-titanic', 'legacy']) {
+    const directory = join(runsRoot, name, '.pi-supervisor');
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, 'state.json');
+    const state = structuredClone(f.state);
+    if (name !== 'legacy') {
+      state.attempts[1].execution = { owner_core_id: 'gx10', terminal_address: name === 'spooky' ? 't1' : 't2', holder_instance: 'holder', program_instance: 'program' };
+    }
+    await writeFile(path, JSON.stringify(state));
+    states.set(name, { state, path });
+  }
+  await symlink(join(runsRoot, 'spaceship-titanic'), join(runsRoot, 'alias'));
+  await mkdir(join(runsRoot, 'partial', '.pi-supervisor'), { recursive: true });
+  await writeFile(join(runsRoot, 'partial', '.pi-supervisor', 'state.json'), '{');
+  await writeFile(f.configPath, JSON.stringify({ schemaVersion: 1, authorityId: 'local', epoch: 'catalog', projectsRoot: runsRoot }));
+  let live = true;
+  const read = () => readProjectView(f.configPath, { readIdentity: async execution => ({ ...execution, state: live ? 'live' : 'exited' }) });
+  const first = await read();
+  assert.deepEqual(first.projects.map(project => project.projectId), ['spaceship-titanic', 'spooky']);
+  assert.ok(first.projects.every(project => project.workers.length === 1 && project.workers[0].state === 'live' && project.assignments.length === 1));
+  const done = states.get('spooky');
+  done.state.attempts[1].outcome = 'done';
+  await writeFile(done.path, JSON.stringify(done.state));
+  assert.deepEqual((await read()).projects.map(project => project.projectId), ['spaceship-titanic']);
+  live = false;
+  assert.deepEqual((await read()).projects, []);
+});
+
 test('an older registry can query the exact remote Worker owner', async t => {
   const f = await fixture(t);
   const execution = { owner_core_id: 'owner-core', terminal_address: 't1b', holder_instance: 'holder', program_instance: 'program' };

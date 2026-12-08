@@ -63,7 +63,22 @@ pi-supervisor machine ls [--refresh]
 
 ## Project View 唯讀快照
 
-從 Supervisor 所在機器讀取一個已登記專案。先建立操作者控制的設定檔，各 ID 在同一來源內保持穩定：
+在 Supervisor 主機上設定一次受信任的 runs 目錄，讓讀取器自動發現直接子目錄內的 `.pi-supervisor/state.json`。每個 Project 使用該子目錄名稱作為 ID，並在有經 hc 驗證的 Worker 時出現在輸出：
+
+```json
+{
+  "schemaVersion": 1,
+  "authorityId": "supervisor-home",
+  "epoch": "initial",
+  "projectsRoot": "/absolute/path/to/runs"
+}
+```
+
+```sh
+pi-supervisor project-view --config ~/.config/pi-supervisor/projects-view.json
+```
+
+目錄須是絕對路徑。讀取器跳過連結及缺少有效狀態檔的子目錄。沒有已驗證 Worker 時回傳空的 `projects`。單一專案歷史仍可用以下設定讀取：
 
 ```json
 {
