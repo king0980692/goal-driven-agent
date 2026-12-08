@@ -101,6 +101,7 @@ export function nextNudge(status, memory) {
   if (status.tasks.some(row => row.ready)) return 'Tasks are ready. Call dispatch.';
   if (status.running.length) return undefined;
   if (status.explore) return status.explore;
+  if (status.home) return status.home;
   if (status.tasks.some(row => row.status === 'failed')) {
     return 'A task used all its attempts. Read the failure notes and call plan_write with a changed approach, then dispatch.';
   }

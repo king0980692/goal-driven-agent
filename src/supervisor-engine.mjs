@@ -25,6 +25,7 @@ export const DEFAULT_BUDGETS = Object.freeze({
   maxExtendFactor: 2,    // extensions can take an attempt to at most this many times the limit it started with
   exploreShare: 0.5,     // with an objective, a finished plan is not the end until this share of the dispatch or time budget is used,
   maxReminders: 2,       // times a worker that ended its turn with nothing pushed is told to carry on, before the attempt fails
+  maxHomeChecks: 2,      // times a finished run with tests failing on the user's own machine is sent back to fix them
   maxStaleExperiments: 6, // or this many experiments in a row ended without earning a merge
 });
 // What each tier changes for a worker, from config.json tiers.<tier>: the agent, the model (passed with --model) and the
@@ -267,7 +268,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   function renderStatus() {
     const clock = at => new Date(at).toTimeString().slice(0, 5);
     const done = state.tasks.filter(row => row.status === 'done').length;
-    const complete = state.tasks.length > 0 && done === state.tasks.length && !unexplored();
+    const complete = state.tasks.length > 0 && done === state.tasks.length && !unexplored() && !notAtHome();
     const phase = complete ? 'complete' : state.stopped ? `stopped: ${state.stopped.reason}` : 'running';
     const width = Math.max(4, ...state.tasks.map(row => row.id.length));
     const lines = [
@@ -930,6 +931,44 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       + 'several that can run at the same time, each depending on the baseline. Then dispatch.' };
   }
 
+  // The workers' machines are not the user's. When every task is done, the engine runs the regression command once on
+  // this machine (where the Supervisor runs and the user will use the result), on the integration branch as it stands;
+  // tests that pass on the workers' machines but fail here make the run unfinished, so the Supervisor plans a fix (a
+  // script that needs bash run with sh, GNU-only options, fixed paths). After maxHomeChecks failing checks the run may
+  // end anyway, with a warning: this machine may simply lack a tool the project needs.
+  async function checkAtHome() {
+    if (!state.regression || state.passing?.command !== state.regression.command || state.stopped) return;
+    if (!state.tasks.length || state.tasks.some(row => row.status !== 'done') || unexplored()) return;
+    if (state.attempts.every(attempt => attempt.machine === LOCAL)) return;
+    if (state.homeCheck?.commit === state.passing.commit) return;
+    const here = join(directory, 'verify', 'home');
+    await git(['worktree', 'remove', '--force', here]);
+    await rm(here, { recursive: true, force: true });
+    await gitOk(['worktree', 'add', '-q', '--detach', here, `refs/heads/${INTEGRATION}`], 'create a checkout of the integration branch');
+    let run;
+    try { run = await checkHere({}, {}, here, state.regression.command); } finally { await git(['worktree', 'remove', '--force', here]); }
+    const { passed } = testResults(run.stdout);
+    const failing = state.passing.tests.filter(name => !passed.has(name));
+    state.homeCheck = { commit: state.passing.commit, platform: `${process.platform}/${process.arch}`, passed: passed.size, failing,
+      // A runner's own complaint (a server that would not start) is usually on stderr, and later suites bury it in stdout.
+      output: failing.length ? [run.stderr.trim() && `stderr: ${tail(run.stderr, 700)}`, `stdout: ${tail(run.stdout, 500)}`].filter(Boolean).join('\n') : '' };
+    if (failing.length) state.homeChecks = (state.homeChecks ?? 0) + 1;
+    await journal({ type: 'home_check', commit: state.passing.commit, passed: passed.size, failing: failing.length });
+    await save();
+  }
+
+  function notAtHome() {
+    const check = state.homeCheck;
+    if (!check || check.commit !== state.passing?.commit || !check.failing.length || (state.homeChecks ?? 0) > budgets.maxHomeChecks) return undefined;
+    if (!state.tasks.length || state.tasks.some(row => row.status !== 'done')) return undefined;
+    return `Every task is done, but the project does not work on this machine (${check.platform}), where the Supervisor runs and the user will run it: `
+      + `${check.failing.length} test(s) that pass on the workers' machines fail here: ${check.failing.slice(0, 10).join('; ')}${check.failing.length > 10 ? '; …' : ''}. `
+      + `The regression command's output here ends with:\n${check.output}\n`
+      + 'This is usually a portability fault, such as a script run with sh that needs bash, an option only GNU tools have, or a fixed path. '
+      + 'Call plan_write with a task (kind refactor) that fixes it so the project runs on both, describing the failure above exactly, since its worker cannot reproduce it on its own machine; '
+      + `then dispatch. The engine runs this check again after the fix is merged. If this machine only lacks a tool the project needs, which no change to the project can fix, say so in your summary: after ${budgets.maxHomeChecks} failing checks the run completes anyway.`;
+  }
+
   // Where the project stands, for the top of plan.md.
   function overview() {
     const lines = [];
@@ -948,6 +987,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       : '回歸：尚無測試結果，第一個合併後開始記錄');
     const unmerged = state.tasks.filter(row => row.outcome && row.integrated === false);
     if (unmerged.length) lines.push(`未合併的實驗：${unmerged.map(row => `${row.id}（${row.outcome}）`).join('、')}；證據在 experiments/，程式在 ${CANDIDATES}/<id>`);
+    if (notAtHome()) lines.push(`尚未結束：本機（${state.homeCheck.platform}）有 ${state.homeCheck.failing.length} 個在 Worker 機器上通過的測試失敗；Supervisor 需安排修正`);
     const more = unexplored();
     if (more) lines.push(`尚未結束：預算只用了 ${Math.round(more.used * 100)}%（滿 ${Math.round(budgets.exploreShare * 100)}% 可結束），連續 ${more.stale}/${budgets.maxStaleExperiments} 個實驗未合併；Supervisor 需再提出實驗`);
     if (state.goal) lines.push(`預算：派工 ${state.counters.dispatches}/${budgets.maxDispatches} · Worker 時間 ${workerMinutes()}/${budgets.maxMinutes} 分`);
@@ -1089,8 +1129,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   function summary() {
     checkBudgets();
     const more = unexplored();
-    const complete = state.tasks.length > 0 && state.tasks.every(row => row.status === 'done') && !more;
+    const away = more ? undefined : notAtHome();
+    const complete = state.tasks.length > 0 && state.tasks.every(row => row.status === 'done') && !more && !away;
     return {
+      ...(away ? { home: away } : {}),
+      ...(!away && state.homeCheck?.failing.length ? { homeWarning: `On this machine (${state.homeCheck.platform}) ${state.homeCheck.failing.length} test(s) that pass on the workers' machines still fail: ${state.homeCheck.failing.slice(0, 10).join('; ')}. Say so in your summary.` } : {}),
       goal: state.goal, ...(state.spec ? { spec: state.spec } : {}), complete, ...(state.stopped && !complete ? { stopped: state.stopped.reason } : {}),
       ...(more ? { explore: more.instruction } : {}),
       ...(warning ? { warning } : {}),
@@ -1283,6 +1326,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
           settled.push(await settle(attempt, expired.has(attempt) ? { stopped: 'limit' } : undefined));
         }
       }
+      await checkAtHome();
       return { settled, ...summary() };
     }),
 
@@ -1314,6 +1358,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       }
       await journal({ type: 'decided', ...record });
       const settled = [await settle(attempt, { stopped: action === 'stop' ? 'stop' : 'limit', why })];
+      await checkAtHome();
       return { settled, ...summary() };
     }),
 
