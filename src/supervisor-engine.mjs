@@ -23,6 +23,8 @@ export const DEFAULT_BUDGETS = Object.freeze({
   blockedMinutes: 5,     // how long a worker may sit at a question before the attempt is given up
   decisionMinutes: 10,   // how long a worker past its time limit keeps running while the Supervisor decides about it
   maxExtendFactor: 2,    // extensions can take an attempt to at most this many times the limit it started with
+  exploreShare: 0.5,     // with an objective, a finished plan is not the end until this share of the dispatch or time budget is used,
+  maxStaleExperiments: 6, // or this many experiments in a row ended without earning a merge
 });
 // What each tier changes for a worker, from config.json tiers.<tier>: the agent, the model (passed with --model) and the
 // time limit. Unset, the agent comes from `prefer` and the model from the agent's own command. The medium tier's default
@@ -250,7 +252,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   function renderStatus() {
     const clock = at => new Date(at).toTimeString().slice(0, 5);
     const done = state.tasks.filter(row => row.status === 'done').length;
-    const complete = state.tasks.length > 0 && done === state.tasks.length;
+    const complete = state.tasks.length > 0 && done === state.tasks.length && !unexplored();
     const phase = complete ? 'complete' : state.stopped ? `stopped: ${state.stopped.reason}` : 'running';
     const width = Math.max(4, ...state.tasks.map(row => row.id.length));
     const lines = [
@@ -812,6 +814,26 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     await journal({ type: 'scored', ...entry, ...(integrated && state.best.commit === result.commit ? { best: true } : {}) });
   }
 
+  // With an objective the goal is to make the number as good as it can be, so a plan whose tasks are all done is not the
+  // end while most of the budget is unused and too few directions were tried: the Supervisor is told to add experiments.
+  // The run may end once a share of the budget is used, or enough experiments in a row failed to earn a merge.
+  function unexplored() {
+    if (!state.objective || state.stopped || !state.tasks.length || state.tasks.some(row => row.status !== 'done')) return undefined;
+    const used = Math.max(state.counters.dispatches / budgets.maxDispatches, workerMinutes() / budgets.maxMinutes);
+    if (used >= budgets.exploreShare) return undefined;
+    const settled = state.attempts.filter(attempt => attempt.outcome === 'done' && task(attempt.taskId)?.kind === 'experiment')
+      .sort((a, b) => a.endedAt - b.endedAt).map(attempt => task(attempt.taskId));
+    let stale = 0;
+    while (stale < settled.length && settled[settled.length - 1 - stale].integrated === false) stale++;
+    if (stale >= budgets.maxStaleExperiments) return undefined;
+    const percent = value => `${Math.round(value * 100)}%`;
+    return { stale, used, instruction: `Every task is done, but the run is not complete: ${percent(used)} of the budget is used `
+      + `(dispatches ${state.counters.dispatches}/${budgets.maxDispatches}, worker minutes ${workerMinutes()}/${budgets.maxMinutes}) and ${stale} experiment(s) in a row ended without a merge. `
+      + `It completes when ${percent(budgets.exploreShare)} of the budget is used or ${budgets.maxStaleExperiments} experiments in a row earn no merge. `
+      + 'Read the evidence in experiments/ and call plan_write with new experiments added to the finished tasks: directions the evidence has not closed, '
+      + 'several that can run at the same time, each depending on the baseline. Then dispatch.' };
+  }
+
   // Where the project stands, for the top of plan.md.
   function overview() {
     const lines = [];
@@ -827,6 +849,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }
     const unmerged = state.tasks.filter(row => row.outcome && row.integrated === false);
     if (unmerged.length) lines.push(`未合併的實驗：${unmerged.map(row => `${row.id}（${row.outcome}）`).join('、')}；證據在 experiments/，程式在 ${CANDIDATES}/<id>`);
+    const more = unexplored();
+    if (more) lines.push(`尚未結束：預算只用了 ${Math.round(more.used * 100)}%（滿 ${Math.round(budgets.exploreShare * 100)}% 可結束），連續 ${more.stale}/${budgets.maxStaleExperiments} 個實驗未合併；Supervisor 需再提出實驗`);
     if (state.goal) lines.push(`預算：派工 ${state.counters.dispatches}/${budgets.maxDispatches} · Worker 時間 ${workerMinutes()}/${budgets.maxMinutes} 分`);
     return lines;
   }
@@ -938,9 +962,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
 
   function summary() {
     checkBudgets();
-    const complete = state.tasks.length > 0 && state.tasks.every(row => row.status === 'done');
+    const more = unexplored();
+    const complete = state.tasks.length > 0 && state.tasks.every(row => row.status === 'done') && !more;
     return {
       goal: state.goal, ...(state.spec ? { spec: state.spec } : {}), complete, ...(state.stopped && !complete ? { stopped: state.stopped.reason } : {}),
+      ...(more ? { explore: more.instruction } : {}),
       ...(warning ? { warning } : {}),
       ...(pendingDecisions().length ? { decisions: pendingDecisions() } : {}),
       ...(state.unusable && Object.keys(state.unusable).length ? { unusableAgents: state.unusable } : {}),

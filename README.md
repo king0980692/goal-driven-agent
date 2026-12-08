@@ -35,6 +35,8 @@ Worker 執行期間 Supervisor 不會反覆呼叫模型輪詢:它結束這一輪
 
 目標是把一個數字做到最好時,計畫可以帶一個 `## 指標`:印出該數字的指令、方向、協定名稱、最小改善與容許退步。最小改善必須大於 0,而且要高於量測本身的雜訊(例如在 n 筆驗證資料上量的比率,至少一個標準誤 sqrt(p(1-p)/n)),否則碰巧的差異會被當成改善合併。指標可以再指定 `成果`(交付的檔案,如 `submission/submission.csv`):分數改變但這個檔案沒有跟著重新產生的合併會被拒絕,所以主幹與 `psv/best` 上的程式和成果永遠一致。engine 每次合併前都在合併後的乾淨 checkout 自己跑這個指令,不採信 Worker 回報的數字:記錄 baseline 的分數;實驗只有比主幹好過最小改善才合併;一般任務退步超過容許值就不合併;驗證過最好的 commit 留在分支 `psv/best`。分數只在同一個協定名稱下互相比較。指令失敗時什麼都不會被更新。沒有指標的專案照舊運作。
 
+有指標時,計畫裡的任務全部做完不等於結束:預算還沒用到 `budgets.exploreShare`(預設 0.5,派工次數或 Worker 時間任一達到即可),而且連續未合併的實驗還不到 `budgets.maxStaleExperiments`(預設 6)個時,`complete` 仍是 false,Supervisor 會被要求讀實驗證據、再提出一批新實驗。plan.md 開頭會顯示「尚未結束」和目前的數字。想早點收工就把這兩個值調小。
+
 ### 時間上限是決策點
 
 Worker 到達時間上限時不會被直接砍掉。`collect` 會把它列在 `decisions`,附上 engine 驗證過的進度(分支上的 commit 數、是否已推送、距離上次 commit 多久)和 Worker 的畫面(未驗證),由 Supervisor 用 `decide` 決定:`extend` 延長(不超過起始上限的 `maxExtendFactor` 倍,預設 2,也不超過專案剩餘的時間預算)、`submit` 停下並驗收它已提交的內容、`stop` 停下並保留 commit 給下一次嘗試。`decisionMinutes`(預設 10 分鐘)內沒有決定,或到達硬上限,Worker 會被停下,已 commit 的內容仍會推送並驗收;這一步由 extension 執行,不需要模型回應。超時不再自動把下次的時間乘 1.5,也不再升 tier:要多給時間,由 Supervisor 在 `dispatch` 時用 `minutes` 指定。

@@ -478,6 +478,44 @@ test('an existing or hand-edited plan.md is continued', async t => {
   assert.deepEqual(warned.tasks.map(row => row.id), ['T1', 'T2', 'T3'], 'the last good plan stays in force');
 });
 
+test('with an objective, a finished plan is not complete until enough budget is used or enough experiments in a row earn no merge', async t => {
+  const objective = { command: 'cat score.txt', metric: 'acc', direction: 'maximize', minImprovement: 0.01, protocol: 'p1' };
+  const run = async budgets => {
+    const { open, repo } = fixture(t, { budgets: { maxAttempts: 1, ...budgets } });
+    const engine = await open();
+    const add = async (id, extra) => {
+      const planned = await engine.status();
+      await engine.writePlan({ goal: 'g', objective, tasks: [...planned.tasks.map(({ id, title, verify, depends, kind }) => ({ id, title, verify, depends, kind, description: 'kept' })), taskOf(id, extra)] });
+      await engine.dispatch({ taskId: id });
+      await engine.collect({ waitSeconds: 30 });
+      return engine.status();
+    };
+    return { add, repo };
+  };
+  // Two experiments in a row without a merge end the run; one does not, and a merge starts the count again.
+  const streak = await run({ maxStaleExperiments: 2 });
+  const based = await streak.add('base', { kind: 'baseline', description: 'Create base.txt MODE_SCORE_0.80' });
+  assert.equal(based.complete, false);
+  assert.match(based.explore, /0 experiment\(s\) in a row ended without a merge.*plan_write/u);
+  assert.match(nextNudge(based, {}), /plan_write/u, 'the Supervisor is sent back to add experiments');
+  assert.match(readFileSync(join(streak.repo, 'plan.md'), 'utf8'), /> 尚未結束：.*連續 0\/2 個實驗未合併/u);
+  assert.equal((await streak.add('flat', { kind: 'experiment', depends: ['base'], description: 'Create flat.txt MODE_EXP_NEG MODE_SCORE_0.80' })).complete, false);
+  assert.equal((await streak.add('up', { kind: 'experiment', depends: ['base'], description: 'Create up.txt MODE_EXP_NEG MODE_SCORE_0.90' })).complete, false);
+  assert.equal((await streak.add('flat2', { kind: 'experiment', depends: ['base'], description: 'Create flat2.txt MODE_EXP_NEG MODE_SCORE_0.90' })).complete, false);
+  const ended = await streak.add('flat3', { kind: 'experiment', depends: ['base'], description: 'Create flat3.txt MODE_EXP_NEG MODE_SCORE_0.90' });
+  assert.deepEqual([ended.complete, ended.explore], [true, undefined]);
+  // Half of the dispatch budget used ends it too.
+  const spent = await run({ maxDispatches: 4 });
+  assert.equal((await spent.add('base', { kind: 'baseline', description: 'Create base.txt MODE_SCORE_0.80' })).complete, false);
+  assert.equal((await spent.add('flat', { kind: 'experiment', depends: ['base'], description: 'Create flat.txt MODE_EXP_NEG MODE_SCORE_0.80' })).complete, true);
+  // Without an objective nothing changes: a finished plan is complete.
+  const plain = fixture(t);
+  const engine = await plain.open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('one')] });
+  await engine.dispatch();
+  assert.equal((await engine.collect({ waitSeconds: 30 })).complete, true);
+});
+
 test('an idle supervisor is sent back to work until the goal is complete, stopped, or stuck', () => {
   const base = { goal: 'g', complete: false, running: [], budgets: { dispatchesUsed: 0, replansUsed: 0 },
     tasks: [{ id: 'T1', status: 'pending', attemptsUsed: 0, ready: true }] };

@@ -97,6 +97,7 @@ export function nextNudge(status, memory) {
   if (status.decisions?.length) return `${status.decisions.map(row => row.taskId).join(', ')} reached the time limit and waits for your decision. Read the report under decisions (plan_read) and call decide.`;
   if (status.tasks.some(row => row.ready)) return 'Tasks are ready. Call dispatch.';
   if (status.running.length) return undefined;
+  if (status.explore) return status.explore;
   if (status.tasks.some(row => row.status === 'failed')) {
     return 'A task used all its attempts. Read the failure notes and call plan_write with a changed approach, then dispatch.';
   }
