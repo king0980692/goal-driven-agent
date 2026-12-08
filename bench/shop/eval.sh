@@ -139,8 +139,27 @@ if os.path.exists(numstat):
     summary["change"]["testsAppendedToExisting"] = sorted(f"{r[2]} +{r[0]}" for r in existing if is_test(r[2]) and r[0] > 20)
 # Structure, for comparing runs by numbers: helpers that several test files each define for themselves (copy-pasted
 # rather than shared), and the largest source file (a feature bolted into an existing file makes it grow).
+def block_hashes(text):
+    # Top-level functions and classes of at least 4 lines, with their name, comments and whitespace removed, so the
+    # same code under another name (request() vs call(), FakeNode vs TestNode) still counts as a copy.
+    import hashlib
+    blocks, cur = [], []
+    for line in text.split("\n"):
+        if line and not line[0].isspace() and not line[0] in "})]" and cur: blocks.append(cur); cur = []
+        cur.append(line)
+    if cur: blocks.append(cur)
+    out = set()
+    for b in blocks:
+        head = b[0]
+        if len([l for l in b if l.strip()]) < 4 or not re.match(r"(export\s+)?(async\s+)?(function|class|const|let)\b", head): continue
+        if head.startswith(("const", "let", "export const", "export let")) and "=>" not in head and "function" not in head and "class" not in head: continue
+        code = "\n".join(b)
+        code = re.sub(r"//[^\n]*|/\*.*?\*/", "", code, flags=re.S)
+        code = re.sub(r"^(export\s+)?(async\s+)?(function\s*\*?|class|const|let)\s*[A-Za-z_$][\w$]*", r"\3", code)
+        out.add(hashlib.sha1(re.sub(r"\s+", "", code).encode()).hexdigest())
+    return out
 def structure(root):
-    copies, sizes = {}, []
+    copies, sizes, bodies = {}, [], {}
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "acceptance", "data", "dist", "build")]
         for f in files:
@@ -148,13 +167,16 @@ def structure(root):
             if not re.search(r"\.(m?js|cjs|ts|tsx|jsx|py|html|css)$", f): continue
             text = open(path, encoding="utf-8", errors="replace").read()
             if is_test(rel):
+                for h in block_hashes(text): bodies.setdefault(h, set()).add(rel)
                 for name in set(re.findall(r"^(?:export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|^class\s+([A-Za-z_$][\w$]*)", text, re.M)):
                     copies.setdefault(next(n for n in name if n), []).append(rel)
             else:
                 sizes.append((text.count("\n"), rel))
     dup = {n: sorted(fs) for n, fs in copies.items() if len(fs) > 1}
     sizes.sort(reverse=True)
-    return {"testHelpersDefinedInSeveralFiles": len(dup), "maxCopiesOfOneHelper": max((len(v) for v in dup.values()), default=0),
+    same = [fs for fs in bodies.values() if len(fs) > 1]
+    return {"sameCodeInSeveralTestFiles": len(same), "maxCopiesOfSameCode": max((len(fs) for fs in same), default=0),
+            "testHelpersDefinedInSeveralFiles": len(dup), "maxCopiesOfOneHelper": max((len(v) for v in dup.values()), default=0),
             "duplicatedHelpers": {n: v for n, v in sorted(dup.items(), key=lambda kv: -len(kv[1]))[:12]},
             "largestSourceFiles": [f"{p} {n}" for n, p in sizes[:3]]}
 summary["structure"] = structure(work)
@@ -167,8 +189,8 @@ if "change" in summary:
     print(f"change: {c['filesChanged']} files ({c['newFiles']} new, {c['existingFilesChanged']} existing), +{c['linesAdded']} -{c['linesDeleted']}")
     if c["testsAppendedToExisting"]: print("  tests appended to existing test files:", ", ".join(c["testsAppendedToExisting"]))
 st = summary["structure"]
-print(f"structure: {st['testHelpersDefinedInSeveralFiles']} test helpers defined in several files (max {st['maxCopiesOfOneHelper']} copies); largest source files: {', '.join(st['largestSourceFiles'])}")
-if "atBase" in st: print(f"  before the change: {st['atBase']['testHelpersDefinedInSeveralFiles']} (max {st['atBase']['maxCopiesOfOneHelper']} copies); largest: {', '.join(st['atBase']['largestSourceFiles'])}")
+print(f"structure: {st['testHelpersDefinedInSeveralFiles']} test helpers defined in several files (max {st['maxCopiesOfOneHelper']} copies), {st['sameCodeInSeveralTestFiles']} identical code blocks in several test files (max {st['maxCopiesOfSameCode']}); largest source files: {', '.join(st['largestSourceFiles'])}")
+if "atBase" in st: print(f"  before the change: {st['atBase']['testHelpersDefinedInSeveralFiles']} (max {st['atBase']['maxCopiesOfOneHelper']} copies), {st['atBase']['sameCodeInSeveralTestFiles']} identical blocks; largest: {', '.join(st['atBase']['largestSourceFiles'])}")
 for r in summary.get("requirements", []):
     print(f"{r['status'].upper():8} {r['id']:5} {r['title']}  ({r['passed']}/{r['passed'] + r['failed']})")
     for f in r["failures"]:
