@@ -10,7 +10,7 @@ export const DEFAULT_TIER = 'medium';
 // experiment: a trial whose result is not known in advance. It is done when it ran as described and committed its
 // evidence (experiments/<id>.json), whatever the result; its code reaches the integration branch only when the result
 // earns it.
-// refactor: work meant to leave behaviour as it is (restructuring, cleanup, documentation), whose acceptance command may
+// refactor: work on what already works (restructuring, cleanup, review and hardening, documentation, handover), whose acceptance command may
 // already pass before the work is done. Every other task's acceptance command must fail on the integration branch first.
 export const KINDS = ['baseline', 'experiment', 'refactor'];
 export const OUTCOMES = ['positive', 'negative', 'inconclusive'];
