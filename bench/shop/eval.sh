@@ -108,7 +108,7 @@ summary["handover"] = {"passed": sum(c["ok"] for c in checks.values()), "total":
 numstat = os.path.join(out, "change-numstat.txt")
 if os.path.exists(numstat):
     before = set(open(os.path.join(out, "base-files.txt")).read().split())
-    rows = [line.split("\t") for line in open(numstat) if line.strip()]
+    rows = [line.rstrip("\n").split("\t", 2) for line in open(numstat) if line.strip()]
     rows = [(int(a) if a.isdigit() else 0, int(d) if d.isdigit() else 0, p) for a, d, p in rows]
     existing = [r for r in rows if r[2] in before]
     summary["change"] = {"filesChanged": len(rows), "newFiles": len(rows) - len(existing), "existingFilesChanged": len(existing),
