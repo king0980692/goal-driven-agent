@@ -11,6 +11,8 @@ pi-supervisor machine add <server> --tags gpu,training --notes "專跑訓練"   
 cd <目標專案的 git repo>
 pi-supervisor "想完成的目標"     # 之後再次執行即接續同一份 plan.md
 pi-supervisor status           # 不啟動 Pi,只印出計畫、執行中的 Worker 與預算
+pi-supervisor btw "問題"       # 問 Supervisor 進度或計畫設計:複製一份它的對話來回答,只能讀檔,不打斷執行中的 Supervisor
+pi-supervisor plan-check FILE  # 檢查一份 plan.md 能否被讀懂,不動任何執行中的進度
 pi-supervisor --local "目標"    # 只在這台機器上做:一樣拆成多個任務,各自在 worktree 裡同時跑(--local=N 指定同時幾個,預設為核心數一半、2 到 4 個;資料夾會記住,--no-local 改回所有機器)
 pi-supervisor reset            # 清除這個資料夾的目標、plan.md 與所有進度(含各機器上的 checkout),重新開始
 ```

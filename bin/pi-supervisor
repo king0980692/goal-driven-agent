@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,8 @@ the psv/integration branch. Run it again later to continue the same plan.
              cores, 2 to 4) run side by side, each in its own worktree. The folder remembers it; --no-local goes back
              to every machine
   status     print the plan, running workers and budgets as JSON, then exit
+  btw <question>  ask a copy of the Supervisor's conversation about the run; the Supervisor is not interrupted
+  plan-check FILE  check that FILE reads as a plan.md, without touching any run
   reset      forget the goal, plan and all progress for this folder, on every machine (--yes skips the question)
 
 Machines:
@@ -85,13 +87,24 @@ if (args[0] === 'machine') {
   try { await machineCommand(args.slice(1)); } catch (error) { fail(error.message); }
   process.exit(0);
 }
+// Checks a plan.md (or a draft of one) the way the engine reads it, without touching any run. Used by plan-view.
+if (args[0] === 'plan-check') {
+  if (args.length !== 2) fail('usage: pi-supervisor plan-check FILE');
+  const { parsePlan, validateTasks } = await import(join(source, 'plan.mjs'));
+  try {
+    const { tasks } = parsePlan(readFileSync(args[1], 'utf8'));
+    validateTasks(tasks);
+    console.log(`ok: ${tasks.length} tasks`);
+  } catch (error) { fail(error.message); }
+  process.exit(0);
+}
 const git = (...gitArgs) => execFileSync('git', gitArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const quietly = (...gitArgs) => { try { return git(...gitArgs); } catch { return undefined; } };
 
 // Workers need a repository with a first commit to branch from. A plain folder is turned into one,
 // except the places where a stray repository would be a mistake.
 let repo = quietly('rev-parse', '--show-toplevel');
-if (['status', 'reset'].includes(args[0]) && (!repo || quietly('-C', repo, 'rev-parse', '--verify', '-q', 'HEAD') === undefined)) {
+if (['status', 'reset', 'btw'].includes(args[0]) && (!repo || quietly('-C', repo, 'rev-parse', '--verify', '-q', 'HEAD') === undefined)) {
   fail('nothing has been started in this folder yet');
 }
 if (!repo) {
@@ -168,6 +181,32 @@ if (args[0] === 'status') {
   try { console.log(JSON.stringify(await (await createEngine({ repo, hc: createHc(), config })).status(), null, 2)); }
   catch (error) { fail(error.message); }
   process.exit(0);
+}
+
+// A side question: a throwaway fork of the Supervisor's newest conversation, with read tools only, answers it and exits.
+// The running Supervisor never sees it.
+if (args[0] === 'btw') {
+  const question = args.slice(1).join(' ').trim();
+  if (!question) fail('usage: pi-supervisor btw <question>');
+  if (!found('pi')) fail('pi is not on PATH');
+  const sessions = join(repo, '.pi-supervisor', 'sessions');
+  const latest = (existsSync(sessions) ? readdirSync(sessions, { recursive: true }) : [])
+    .map(name => join(sessions, String(name))).filter(path => path.endsWith('.jsonl'))
+    .map(path => [path, statSync(path).mtimeMs]).sort((a, b) => b[1] - a[1])[0]?.[0];
+  const settings = (() => { try { return JSON.parse(readFileSync(join(homedir(), '.config', 'pi-supervisor', 'config.json'), 'utf8')); } catch { return {}; } })();
+  const scratch = mkdtempSync(join(tmpdir(), 'psv-btw-'));
+  const answer = spawnSync('pi', [
+    '--print', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-mcp',
+    '--tools', 'read,grep,find,ls',
+    '--append-system-prompt', join(source, 'pi-supervisor-prompt.md'),
+    '--append-system-prompt', join(source, 'pi-supervisor-btw-prompt.md'),
+    ...(latest ? ['--session-dir', scratch, '--fork', latest] : ['--no-session']),
+    ...(typeof settings.model === 'string' ? ['--model', settings.model] : []),
+    '--', `Side question from the operator: ${question}`,
+  ], { cwd: repo, stdio: ['ignore', 'inherit', 'inherit'] });
+  rmSync(scratch, { recursive: true, force: true });
+  if (answer.error) fail(answer.error.message);
+  process.exit(answer.status ?? 1);
 }
 
 if (!found('pi')) fail('pi is not on PATH. Install: curl -fsSL https://pi.dev/install.sh | sh');
