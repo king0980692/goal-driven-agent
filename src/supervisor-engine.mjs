@@ -24,6 +24,7 @@ export const DEFAULT_BUDGETS = Object.freeze({
   decisionMinutes: 10,   // how long a worker past its time limit keeps running while the Supervisor decides about it
   maxExtendFactor: 2,    // extensions can take an attempt to at most this many times the limit it started with
   exploreShare: 0.5,     // with an objective, a finished plan is not the end until this share of the dispatch or time budget is used,
+  maxReminders: 2,       // times a worker that ended its turn with nothing pushed is told to carry on, before the attempt fails
   maxStaleExperiments: 6, // or this many experiments in a row ended without earning a merge
 });
 // What each tier changes for a worker, from config.json tiers.<tier>: the agent, the model (passed with --model) and the
@@ -896,6 +897,29 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // Ends an attempt. Normally the worker has stopped by itself and its branch is verified. `stopped` is for a worker still
   // running at its time limit: it is stopped first and its commits pushed for it, then either checked like any result
   // ('limit': a decision ran out, the hard limit, or the Supervisor chose submit) or set aside unchecked ('stop').
+  // Some agents end their turn in the middle of the work (after a first look, or to "wait" for something) and sit at
+  // their prompt with nothing pushed. That is not a result and not yet a failure: the worker is told to carry on, a few
+  // times, before the attempt is settled. Only a live agent that reported the end of a turn is reminded, and only while
+  // its branch is not on the remote; anything pushed is checked as usual. Returns whether it was reminded.
+  async function remind(attempt, waited) {
+    if (!hc.send || waited.reason !== 'status' || waited.exit_code != null || waited.status === 'blocked') return false;
+    if (!attempt.worktree || (attempt.reminders ?? 0) >= budgets.maxReminders) return false;
+    if (now() - attempt.startedAt > limitOf(attempt) * 60_000) return false;
+    const pushed = await hc.exec(attempt.machine, `cd ${shq(attempt.worktree)} && { git ls-remote --heads origin ${shq(`refs/heads/${attempt.branch}`)} | grep -q . && echo pushed || echo missing; }`,
+      { timeoutMs: 60_000 }).catch(() => ({ code: 1, stdout: '' }));
+    if (pushed.code !== 0 || !/^missing$/mu.test(pushed.stdout)) return false;
+    attempt.reminders = (attempt.reminders ?? 0) + 1;
+    try {
+      await hc.send(attempt.terminal, `You ended your turn, but task ${attempt.taskId} is not finished: nothing has been pushed to ${attempt.branch}. Nobody will answer you and no notification is coming. `
+        + `Carry on now and do not stop until the work is done: run the acceptance command, commit, and run: git push origin HEAD:refs/heads/${attempt.branch}. `
+        + 'If you cannot finish, write the reason to BLOCKED.md, commit it and push the same way.');
+    } catch { return false; }
+    await journal({ type: 'reminded', taskId: attempt.taskId, number: attempt.number, reminders: attempt.reminders });
+    // Its status takes a moment to turn to working; a wait started before that would return at once.
+    await sleep(startupMs);
+    return true;
+  }
+
   async function settle(attempt, { stopped, why } = {}) {
     const row = task(attempt.taskId);
     // The views go first: a herdr pane still attached to a terminal that is killed under it can leave herdr's screen stuck.
@@ -1106,8 +1130,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         if (!overdue.length) {
           const abort = new AbortController();
           let finished = false;
+          let reminded = false;
           const waits = open.map(attempt => hc.wait(attempt.terminal, seconds, abort.signal).then(
-            result => {
+            async result => {
               if (finished) return;
               // Still working through the whole wait: whatever question it was stuck at is behind it.
               if (result.reason === 'timeout') { delete attempt.blockedSince; return; }
@@ -1119,6 +1144,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
               } else {
                 delete attempt.blockedSince;
               }
+              if (await remind(attempt, result)) { reminded = true; return; }
               ended.add(attempt);
             },
             // A terminal that can no longer be waited on has ended; its branch decides the outcome.
@@ -1135,6 +1161,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
             abort.abort();
             await Promise.allSettled(waits);
           }
+          if (reminded) await save();
           // A blocked terminal answers a wait at once; pause so the caller does not spin while it sorts itself out.
           if (!ended.size && blocked.size) await sleep(Math.min(seconds, 20) * 1000 * (startupMs ? 1 : 0));
         }
@@ -1202,10 +1229,13 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         const stop = () => abort.abort();
         signal?.addEventListener('abort', stop, { once: true });
         let news;
+        let reminded = false;
         const waits = open.filter(attempt => !attempt.blockedSince).map(attempt => hc.wait(attempt.terminal, seconds, abort.signal).then(
-          result => {
+          async result => {
             if (result.reason === 'timeout') return;
             if (result.status === 'blocked' && result.exit_code == null) attempt.blockedSince ??= now();
+            // A worker that only ended its turn is told to carry on here, without waking the Supervisor's model.
+            else if (await remind(attempt, result)) reminded = true;
             else news = 'ended';
           },
           // A terminal that can no longer be waited on has ended, unless this wait was called off.
@@ -1219,6 +1249,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
           abort.abort();
           signal?.removeEventListener('abort', stop);
         }
+        if (reminded) await exclusive(save);
         if (news) return { reason: news };
         for (const attempt of blocked) {
           const info = await hc.get(attempt.terminal).catch(() => ({ state: 'finished' }));

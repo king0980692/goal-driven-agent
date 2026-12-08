@@ -914,6 +914,37 @@ test('in local mode every task runs on this machine, several at once, with a sha
   assert.equal((await engine.status()).complete, true);
 });
 
+test('a worker that ends its turn with nothing pushed is told to carry on, a limited number of times', async t => {
+  // An agent that stays at its prompt after a turn: hc reports the end of the turn, not an exit.
+  const turnEnds = (hc, times) => {
+    const real = hc.wait.bind(hc);
+    hc.sent = [];
+    hc.send = async (terminal, text) => { hc.sent.push([terminal, text]); };
+    hc.wait = async (terminal, ...rest) => (times-- > 0 ? { ended: true, reason: 'status', status: 'done', exit_code: null } : real(terminal, ...rest));
+  };
+  const first = fixture(t);
+  turnEnds(first.hc, 1);
+  const engine = await first.open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_SLOW' })] });
+  await engine.dispatch();
+  assert.deepEqual((await engine.watch()).reason, 'ended', 'the turn that ended early is not news for the Supervisor');
+  assert.equal(first.hc.sent.length, 1);
+  assert.match(first.hc.sent[0][1], /task T1 is not finished: nothing has been pushed to psv\/\S+\/T1-a1\..*git push origin HEAD:refs\/heads\/psv/u);
+  assert.equal((await engine.collect({ waitSeconds: 30 })).settled[0].outcome, 'done');
+  assert.match(readFileSync(join(first.repo, '.pi-supervisor', 'journal.jsonl'), 'utf8'), /"type":"reminded","taskId":"T1","number":1,"reminders":1/u);
+
+  // It never pushes: after the reminders are used up the attempt fails as before.
+  const second = fixture(t, { budgets: { maxReminders: 2 } });
+  turnEnds(second.hc, 5);
+  const stuck = await second.open();
+  await stuck.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_SILENT' })] });
+  await stuck.dispatch();
+  let settled = [];
+  for (let round = 0; round < 4 && !settled.length; round++) settled = (await stuck.collect({ waitSeconds: 30 })).settled;
+  assert.equal(second.hc.sent.length, 2);
+  assert.match(settled[0].reason, /did not push|pushed no commits/u);
+});
+
 test('commits a stopped worker left unpushed are pushed for it and handed to the retry', async t => {
   const { open, hc, repo } = fixture(t);
   const engine = await open();
