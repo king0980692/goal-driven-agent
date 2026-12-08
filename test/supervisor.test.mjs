@@ -673,6 +673,55 @@ test('a task whose acceptance command already passes before any work is not disp
   await engine.collect({ waitSeconds: 30 });
 });
 
+test('a finished run whose tests fail only on the user\'s machine is sent back to fix them, and completes once they pass there', async t => {
+  const { open, repo } = fixture(t, { budgets: { maxAttempts: 1 } });
+  // Passes on the workers' machines; on the user's machine (PSV_TEST_AT_HOME set) only once fixed.txt exists.
+  const regression = { command: 'if [ -z "$PSV_TEST_AT_HOME" ] || [ -f fixed.txt ]; then echo "ok - starts"; else echo "not ok - starts"; fi' };
+  t.after(() => { delete process.env.PSV_TEST_AT_HOME; });
+  let engine = await open();
+  await engine.writePlan({ goal: 'g', regression, tasks: [taskOf('one')] });
+  await engine.dispatch();
+  assert.equal((await engine.collect({ waitSeconds: 30 })).complete, true, 'a run that ran only here needs no check here');
+  // As if the task had run on another machine.
+  const file = join(repo, '.pi-supervisor', 'state.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  for (const attempt of state.attempts) attempt.machine = 'remote';
+  writeFileSync(file, JSON.stringify(state));
+  process.env.PSV_TEST_AT_HOME = '1';
+  engine = await open();
+  const away = await engine.collect({ waitSeconds: 1 });
+  assert.equal(away.complete, false);
+  assert.match(away.home, /does not work on this machine.*1 test\(s\) that pass on the workers' machines fail here: starts/su);
+  assert.equal(nextNudge(away, {}), away.home, 'the Supervisor is sent back with it');
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /> 尚未結束：本機（.*）有 1 個在 Worker 機器上通過的測試失敗/u);
+  await engine.writePlan({ regression, tasks: [taskOf('one'), taskOf('fixed', { kind: 'refactor' })] });
+  assert.equal((await engine.dispatch()).dispatched[0].taskId, 'fixed');
+  const fixed = await engine.collect({ waitSeconds: 30 });
+  assert.equal(fixed.settled[0].outcome, 'done');
+  assert.deepEqual([fixed.complete, fixed.home, fixed.homeWarning], [true, undefined, undefined]);
+  const checks = readFileSync(join(repo, '.pi-supervisor', 'journal.jsonl'), 'utf8').split('\n').filter(line => line.includes('"home_check"')).map(line => JSON.parse(line));
+  assert.deepEqual(checks.map(entry => entry.failing), [1, 0]);
+});
+
+test('a run still failing on the user\'s machine after maxHomeChecks checks completes with a warning', async t => {
+  const { open, repo } = fixture(t, { budgets: { maxAttempts: 1, maxHomeChecks: 1 } });
+  const regression = { command: 'if [ -z "$PSV_TEST_AT_HOME" ]; then echo "ok - starts"; else echo "not ok - starts"; fi' };
+  t.after(() => { delete process.env.PSV_TEST_AT_HOME; });
+  let engine = await open();
+  await engine.writePlan({ goal: 'g', regression, tasks: [taskOf('one')] });
+  await engine.dispatch();
+  await engine.collect({ waitSeconds: 30 });
+  const file = join(repo, '.pi-supervisor', 'state.json');
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  for (const attempt of state.attempts) attempt.machine = 'remote';
+  writeFileSync(file, JSON.stringify(state));
+  process.env.PSV_TEST_AT_HOME = '1';
+  engine = await open();
+  const ended = await engine.collect({ waitSeconds: 1 });
+  assert.deepEqual([ended.complete, ended.home], [true, undefined]);
+  assert.match(ended.homeWarning, /1 test\(s\) that pass on the workers' machines still fail: starts/u);
+});
+
 test('machine probes become tags', () => {
   const probe = parseProbe('os=darwin\narch=arm64\ncpus=10\nmem_gb=32\ngpu=\nagents= claude pi\ngit=yes\n');
   assert.deepEqual(probe, { os: 'macos', arch: 'aarch64', cpus: 10, memGb: 32, gpu: '', agents: ['claude', 'pi'], git: true, tools: [], path: '' });
