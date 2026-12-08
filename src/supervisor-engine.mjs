@@ -755,7 +755,21 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       if (state.regression && codeMerges) {
         const run = attempt.machine === LOCAL ? await checkHere(row, attempt, scratch, state.regression.command) : await checkOn(row, attempt, merged, state.regression.command);
         const { passed, failed } = testResults(run.stdout);
-        const before = state.passing?.command === state.regression.command ? state.passing.tests : undefined;
+        let before = state.passing?.command === state.regression.command ? state.passing.tests : undefined;
+        // Nothing recorded yet under this command, as when the run starts on a project that already has working code and
+        // tests: the integration branch as it stands is measured first, so the first merge cannot break them unseen.
+        if (!before) {
+          let start;
+          if (attempt.machine === LOCAL) {
+            const here = `${scratch}-base`;
+            await git(['worktree', 'remove', '--force', here]);
+            await rm(here, { recursive: true, force: true });
+            await gitOk(['worktree', 'add', '-q', '--detach', here, base], 'create a checkout of the integration branch');
+            try { start = await checkHere(row, attempt, here, state.regression.command); } finally { await git(['worktree', 'remove', '--force', here]); }
+          } else start = await checkOn(row, attempt, base, state.regression.command);
+          const found = testResults(start.stdout).passed;
+          if (found.size) before = [...found];
+        }
         if (run.timedOut) return { ok: false, reason: `the regression command (${state.regression.command}) timed out; nothing was merged` };
         if (before?.length && !passed.size && !failed.size) {
           return { ok: false, reason: `the regression command (${state.regression.command}) reported no test results (exit ${run.code}): ${tail(run.stdout + run.stderr, 400)}; nothing was merged` };

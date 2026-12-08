@@ -637,6 +637,20 @@ test('the regression command: a merge that makes a test fail that passed before 
   assert.equal((await engine.status()).regression.passing, 3);
 });
 
+test('on a project that already has passing tests, the first merge cannot break them either', async t => {
+  const { open, repo } = fixture(t, { budgets: { maxAttempts: 1 } });
+  writeFileSync(join(repo, 'old.txt'), 'done\n');
+  git(repo, 'add', '-A');
+  git(repo, '-c', 'user.name=t', '-c', 'user.email=t@localhost', 'commit', '-qm', 'existing work');
+  const engine = await open();
+  const regression = { command: 'for f in *.txt; do case $f in BROKEN-*) echo "not ok - ${f#BROKEN-}";; *) echo "ok - $f";; esac; done' };
+  await engine.writePlan({ goal: 'g', regression, tasks: [taskOf('BROKEN-old')] });
+  await engine.dispatch();
+  const first = (await engine.collect({ waitSeconds: 30 })).settled[0];
+  assert.equal(first.outcome, 'failed');
+  assert.match(first.reason, /now failing: old\.txt/u);
+});
+
 test('machine probes become tags', () => {
   const probe = parseProbe('os=darwin\narch=arm64\ncpus=10\nmem_gb=32\ngpu=\nagents= claude pi\ngit=yes\n');
   assert.deepEqual(probe, { os: 'macos', arch: 'aarch64', cpus: 10, memGb: 32, gpu: '', agents: ['claude', 'pi'], git: true, tools: [], path: '' });
