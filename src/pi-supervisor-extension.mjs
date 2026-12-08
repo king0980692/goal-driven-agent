@@ -9,7 +9,7 @@ const text = { type: 'string' };
 const words = { type: 'array', items: text };
 const schema = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
-export const supervisorToolNames = ['plan_read', 'plan_write', 'machines', 'dispatch', 'collect'];
+export const supervisorToolNames = ['plan_read', 'plan_write', 'machines', 'dispatch', 'collect', 'decide'];
 
 export function supervisorTools(engine) {
   return {
@@ -55,22 +55,35 @@ export function supervisorTools(engine) {
     dispatch: {
       description: 'Start workers. With no arguments, every ready task goes to the least busy machine that satisfies its needs. ' +
         'Name a task with a machine or agent to place it yourself.',
-      parameters: schema({ taskId: text, machine: text, agent: text }),
+      parameters: schema({ taskId: text, machine: text, agent: text,
+        minutes: { type: 'number', description: 'Only with taskId: the time limit for this attempt, when you judge from an earlier attempt\'s progress that the tier\'s usual limit is wrong. At most the tier\'s limit times maxExtendFactor.' } }),
       run: params => engine.dispatch(params),
     },
     collect: {
       description: 'Merge the branch of every worker that has stopped into a clean checkout and run the task\'s acceptance command. ' +
         'Returns the verified outcome of each finished worker. When none has stopped it waits up to waitSeconds and returns nothing settled. ' +
         'Do not call it again and again to wait: while workers run and nothing else is to be done, end your turn. ' +
-        'You are woken with a message as soon as a worker stops, and then call collect.',
+        'You are woken with a message as soon as a worker stops, and then call collect. ' +
+        'A worker that reaches its time limit is not stopped: collect returns it under `decisions` with a progress report, and you call decide.',
       parameters: schema({ waitSeconds: { type: 'integer', description: 'How long to wait when no worker has stopped, 1 to 600. Default 30.' } }),
       run: params => engine.collect({ waitSeconds: 30, ...params }),
+    },
+    decide: {
+      description: 'Decide about a worker that reached its time limit, listed under `decisions` by collect and plan_read. The worker keeps running until you decide; ' +
+        'if you do not decide within decideWithinMinutes it is stopped and what it committed is checked. Judge from the report: `verifiedByEngine` is fact, `workerScreenUnverified` is only what the worker shows. ' +
+        'extend: recent commits and a clear, short remainder; give the minutes that remainder needs (bounded by canExtendByMinutes). ' +
+        'submit: it looks finished or nearly so; it is stopped and its commits are checked with the acceptance command. ' +
+        'stop: no real progress, or the wrong direction; it is stopped, its commits are kept on its branch, and you then change the plan (split the task, simplify it, try another approach) or dispatch it again to take the commits over.',
+      parameters: schema({ taskId: text, action: { type: 'string', enum: ['extend', 'submit', 'stop'] },
+        minutes: { type: 'number', description: 'For extend: how many more minutes, counted from now.' },
+        reason: { ...text, description: 'One sentence: what you saw and why you decided so. An extended worker is shown it.' } }, ['taskId', 'action']),
+      run: params => engine.decide(params),
     },
   };
 }
 
 const progressOf = status => JSON.stringify([status.tasks.map(row => [row.id, row.status, row.attemptsUsed]),
-  status.running.length, status.budgets.dispatchesUsed, status.budgets.replansUsed]);
+  status.running.length, (status.decisions ?? []).map(row => [row.taskId, row.attempt]), status.budgets.dispatchesUsed, status.budgets.replansUsed]);
 
 // Decides whether a supervisor about to stop should be sent back to work, and with what instruction. While workers run
 // and nothing else is to be done it is let stop: the worker watch (below) wakes it when a worker stops.
@@ -80,6 +93,7 @@ export function nextNudge(status, memory) {
   memory.idle = progress === memory.progress ? (memory.idle ?? 0) + 1 : 0;
   memory.progress = progress;
   if (memory.idle >= 3) return undefined;
+  if (status.decisions?.length) return `${status.decisions.map(row => row.taskId).join(', ')} reached the time limit and waits for your decision. Read the report under decisions (plan_read) and call decide.`;
   if (status.tasks.some(row => row.ready)) return 'Tasks are ready. Call dispatch.';
   if (status.running.length) return undefined;
   if (status.tasks.some(row => row.status === 'failed')) {
@@ -125,7 +139,8 @@ export default async function (pi) {
   const WAKE = {
     ended: 'A worker has stopped. Call collect and act on the results.',
     blocked: 'A worker has been stuck at a question too long. Call collect.',
-    overdue: 'A worker ran past its time limit. Call collect.',
+    overdue: 'A worker reached its time limit and is still running. Call collect for its progress report, then call decide.',
+    expired: 'A worker past its time limit was stopped, because no decision came in time or it reached its hard limit, and what it had committed was checked. Call plan_read and carry on.',
   };
   async function watchWorkers() {
     if (watching) return;
@@ -135,6 +150,8 @@ export default async function (pi) {
       const status = await engine.status();
       if (!status.goal || status.complete || status.stopped || !status.running.length) result = { reason: 'idle' };
       else result = await engine.watch({ signal: controller.signal });
+      // The stop at the hard limit does not wait for the model: the engine carries it out here.
+      if (result.reason === 'expired' && !controller.signal.aborted) await engine.collect({ waitSeconds: 1 });
     } catch (error) {
       // hc may be briefly unreachable: wait a minute so a broken watch does not wake the model in a loop.
       await new Promise(resolve => { const timer = setTimeout(resolve, 60_000); controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); });

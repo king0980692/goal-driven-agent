@@ -28,6 +28,7 @@ case "$prompt" in *MODE_NOSCORE*) rm -f score.txt ;; esac
 case "$prompt" in *MODE_EXP_BROKEN*) mkdir -p experiments; printf '{"outcome":"great"}' > "experiments/$id.json" ;; esac
 git add -A
 git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
+case "$prompt" in *MODE_BLOCK*) sleep 30 ;; esac
 case "$prompt" in *MODE_UNPUSHED*) exit 0 ;; esac
 git push -q origin "HEAD:refs/heads/$branch"
 `;
@@ -721,20 +722,70 @@ test('plan.md starts with a stage checklist built from the dependencies', () => 
   assert.deepEqual(parsePlan(text.replace('[ ] stage-3', '[x] stage-3')).tasks.find(row => row.id === 'SUBMIT').status, 'pending');
 });
 
-test('a retry never gets less time than an earlier attempt, and one after a timeout gets half as much again', async t => {
-  const { open } = fixture(t, { budgets: { attemptMinutes: 0.01 }, tiers: { medium: { attemptMinutes: 0.01 }, tough: { attemptMinutes: 0.005 } } });
+test('a worker at its time limit keeps running while the Supervisor decides, and an extension lets it finish', async t => {
+  const { open, hc } = fixture(t, { budgets: { attemptMinutes: 0.01, maxExtendFactor: 20 } });
+  hc.sent = [];
+  hc.send = async (terminal, text) => { hc.sent.push([terminal, text]); };
   const engine = await open();
-  // The worker sleeps past its limit.
-  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'MODE_SLOW' })] });
-  const first = await engine.dispatch();
-  assert.equal(first.running[0].limitMinutes, 0.01);
-  await new Promise(resolve => setTimeout(resolve, 1200));
-  const collected = await engine.collect({ waitSeconds: 1 });
-  assert.match(collected.settled[0].reason, /no result after/u);
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_SLOW' })] });
+  await engine.dispatch();
+  await new Promise(resolve => setTimeout(resolve, 800));
+  const asked = await engine.collect({ waitSeconds: 1 });
+  assert.deepEqual(asked.settled, [], 'nothing is stopped at the limit');
+  assert.equal(asked.running.length, 1);
+  const [report] = asked.decisions;
+  assert.deepEqual([report.taskId, report.attempt, report.limitMinutes, report.hardLimitMinutes], ['T1', 1, 0.01, 0.2]);
+  assert.deepEqual(report.verifiedByEngine, { commitsOnBranch: 0, commitsNotPushed: 0, uncommittedFiles: 0, checkpointAvailable: false });
+  assert.equal((await (await open()).status()).decisions.length, 1, 'a pending decision survives a restart');
+  await assert.rejects(engine.decide({ taskId: 'T1', action: 'extend', minutes: 1, attempt: 7 }), /No decision is pending/u);
+
+  const extended = await engine.decide({ taskId: 'T1', action: 'extend', minutes: 99, reason: 'nearly there' });
+  assert.equal(extended.extended.limitMinutes, 0.2, 'an extension stops at the hard limit');
+  assert.equal(extended.decisions, undefined);
+  assert.match(hc.sent[0][1], /given .* more minutes.*nearly there/u);
+  await assert.rejects(engine.decide({ taskId: 'T1', action: 'stop' }), /No decision is pending/u, 'a decision is used once');
+  const done = await engine.collect({ waitSeconds: 30 });
+  assert.deepEqual([done.settled[0].outcome, done.complete], ['done', true]);
+});
+
+test('stopping at the limit keeps the tier and the time as they were, and the Supervisor may name the time for the retry', async t => {
+  const { open, hc } = fixture(t, { budgets: { attemptMinutes: 0.01 }, tiers: { medium: { attemptMinutes: 0.01 }, tough: { attemptMinutes: 0.005 } } });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'MODE_SLOW MODE_UNPUSHED', verify: 'test -f never.txt' })] });
+  await engine.dispatch();
+  await new Promise(resolve => setTimeout(resolve, 800));
+  await engine.collect({ waitSeconds: 1 });
+  const stopped = await engine.decide({ taskId: 'T1', action: 'stop', reason: 'no commits' });
+  assert.match(stopped.settled[0].reason, /stopped by the supervisor after .* minutes \(no commits\)/u);
+  assert.equal(statusOf(stopped, 'T1'), 'pending');
+  assert.equal(stopped.tasks[0].nextTier, undefined, 'running out of time does not raise the tier');
   const second = await engine.dispatch();
-  assert.equal(second.running[0].tier, 'tough');
-  assert.equal(second.running[0].limitMinutes, 1);
-  await engine.collect({ waitSeconds: 30 });
+  assert.deepEqual([second.running[0].tier, second.running[0].limitMinutes], ['medium', 0.01], 'no automatic half as much again');
+  await new Promise(resolve => setTimeout(resolve, 800));
+  await engine.collect({ waitSeconds: 1 });
+  await engine.decide({ taskId: 'T1', action: 'stop' });
+  const third = await engine.dispatch({ taskId: 'T1', minutes: 5 });
+  assert.equal(third.running[0].limitMinutes, 0.02, 'the named time is capped at the tier limit times maxExtendFactor');
+  assert.match(hc.started.at(-1).argv.at(-1), /You have 0\.02 minutes/u);
+});
+
+test('a decision that does not come in time stops the worker and checks what it committed', async t => {
+  const { open, repo } = fixture(t, { budgets: { attemptMinutes: 0.005, decisionMinutes: 0.005, maxExtendFactor: 100 } });
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_UNPUSHED MODE_BLOCK' }), taskOf('T2', { description: 'MODE_SLOW', verify: 'test -f never.txt' })] });
+  await engine.dispatch();
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.deepEqual(await engine.watch(), { reason: 'overdue' });
+  assert.equal((await engine.collect({ waitSeconds: 1 })).decisions.length, 2);
+  assert.deepEqual(await engine.watch(), { reason: 'expired' }, 'after asking, only the decision running out is news');
+  const settled = (await engine.collect({ waitSeconds: 1 })).settled;
+  const of = id => settled.find(row => row.taskId === id);
+  assert.equal(of('T1').outcome, 'done', 'commits the stopped worker never pushed are pushed for it and pass the check');
+  assert.equal(git(repo, 'show', `${INTEGRATION}:T1.txt`), 'done');
+  assert.match(of('T2').reason, /no accepted result after .* minutes; the worker was stopped and what it had committed was checked/u);
+  await assert.rejects(engine.decide({ taskId: 'T2', action: 'extend', minutes: 1 }), /No decision is pending/u);
+  const asks = readFileSync(join(repo, '.pi-supervisor', 'journal.jsonl'), 'utf8').split('\n').filter(line => line.includes('"decision_needed"')).length;
+  assert.equal(asks, 2, 'each attempt is asked about once');
 });
 
 test('in local mode every task runs on this machine, several at once, with a shared folder here', async t => {

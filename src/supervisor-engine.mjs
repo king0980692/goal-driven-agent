@@ -21,6 +21,8 @@ export const DEFAULT_BUDGETS = Object.freeze({
   attemptMinutes: 60,    // one worker's time limit
   verifyMinutes: 15,     // one acceptance command's time limit
   blockedMinutes: 5,     // how long a worker may sit at a question before the attempt is given up
+  decisionMinutes: 10,   // how long a worker past its time limit keeps running while the Supervisor decides about it
+  maxExtendFactor: 2,    // extensions can take an attempt to at most this many times the limit it started with
 });
 // What each tier changes for a worker, from config.json tiers.<tier>: the agent, the model (passed with --model) and the
 // time limit. Unset, the agent comes from `prefer` and the model from the agent's own command. The medium tier's default
@@ -140,6 +142,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // The tier the next attempt of a task runs at: the Supervisor's choice, raised by failures, never lowered by a later plan.
   const tierOf = row => TIERS[Math.min(TIERS.length - 1, Math.max(TIERS.indexOf(row.tier ?? DEFAULT_TIER), row.floor ?? 0))];
   const limitOf = attempt => attempt.limitMinutes ?? budgets.attemptMinutes;
+  // The time limit is where the Supervisor decides about an attempt; this is where it ends whatever was decided.
+  const hardLimitOf = attempt => (attempt.baseLimitMinutes ?? limitOf(attempt)) * budgets.maxExtendFactor;
   // Large files go to a shared folder instead of git (config.json shared: { machine, root, ssh }). The folder lives on one
   // machine; every other machine keeps a copy at the same path under its home, filled with rsync over ssh before a worker
   // starts, and sends back the folder of a task it finished. Each task writes only into its own subfolder.
@@ -521,11 +525,14 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     const sharedPath = /^PSV_SHARED_DIR=(.+)$/mu.exec(prepared.stdout)?.[1];
     // The worker gets the machine's login PATH so the agent and the project's own tools are found.
     // The choice's model belongs to the choice's agent; any other agent keeps the model of its own command.
-    // A retry never gets less time than an earlier attempt of the task had, and one after a timeout gets half as much again,
-    // whatever its tier's own limit: a task that ran out of time is not helped by a stronger model with a shorter clock.
+    // A retry never gets less time than an earlier attempt of the task had, whatever its tier's own limit. Running out of
+    // time does not by itself buy more: the Supervisor, having seen what the attempt got done, names the minutes when it
+    // dispatches the task again (up to the tier's limit times maxExtendFactor).
     const earlier = state.attempts.filter(attempt => attempt.taskId === row.id && attempt.outcome === 'failed');
-    const earned = Math.max(0, ...earlier.map(attempt => attempt.timedOut ? Math.ceil(limitOf(attempt) * 1.5) : limitOf(attempt)));
-    const limitMinutes = Math.max(option.attemptMinutes ?? tiers[tier].attemptMinutes, earned);
+    const earned = Math.max(0, ...earlier.map(attempt => attempt.baseLimitMinutes ?? limitOf(attempt)));
+    const tierMinutes = option.attemptMinutes ?? tiers[tier].attemptMinutes;
+    const asked = Number(option.minutes);
+    const limitMinutes = asked > 0 ? Math.min(asked, tierMinutes * budgets.maxExtendFactor) : Math.max(tierMinutes, earned);
     const own = !option.agent || option.agent === agent;
     const model = own ? option.model : undefined;
     const effort = own ? option.effort : undefined;
@@ -557,7 +564,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       }
       await hc.keys(started.address, rule.keys).catch(() => {});
     }
-    const attempt = { taskId: row.id, number, machine: machine.name, agent, tier, ...(model ? { model } : {}), ...(effort ? { effort } : {}), limitMinutes, branch, worktree, terminal: started.address, startedAt: now(),
+    const attempt = { taskId: row.id, number, machine: machine.name, agent, tier, ...(model ? { model } : {}), ...(effort ? { effort } : {}), limitMinutes, baseLimitMinutes: limitMinutes, branch, worktree, terminal: started.address, startedAt: now(),
       ...(fetchFrom ? { fetchFrom } : {}), ...(sharedPath ? { shared: sharedPath } : {}) };
     const opened = await workspaces?.open({ machine, project: basename(repo), label: row.id, worktree, terminal: started.address }).catch(() => []);
     if (opened?.length) attempt.workspaces = opened;
@@ -810,22 +817,77 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return lines;
   }
 
-  async function settle(attempt, early) {
+  // What the engine can establish about a running attempt without trusting the worker: the commits in its worktree. The
+  // worker's own screen is passed along separately, marked as unverified.
+  async function progressReport(attempt) {
     const row = task(attempt.taskId);
-    const result = early ?? await verify(row, attempt);
-    if (!result.ok) {
-      const screen = await hc.read(attempt.terminal, 25).catch(() => '');
-      if (screen.trim()) result.reason += `\nLast lines of the worker's terminal:\n${tail(screen, 800)}`;
+    const facts = {};
+    if (attempt.worktree) {
+      const script = [`cd ${shq(attempt.worktree)} || exit 0`,
+        `echo "commits=$(git rev-list --count ${shq(`origin/${INTEGRATION}`)}..HEAD 2>/dev/null)"`,
+        'echo "unpushed=$(git rev-list --count HEAD --not --remotes=origin 2>/dev/null)"',
+        `echo "uncommitted=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"`,
+        'echo "age=$(( $(date +%s) - $(git log -1 --format=%ct) ))"', 'echo "subject=$(git log -1 --format=%s)"',
+        ...(row.kind === 'experiment' ? [`[ -f ${shq(evidencePath(row.id))} ] && echo evidence=yes || echo evidence=no`] : [])].join('\n');
+      const out = await hc.exec(attempt.machine, script, { timeoutMs: 60_000 }).catch(() => ({ stdout: '' }));
+      for (const line of out.stdout.split('\n')) { const found = /^([a-z]+)=(.*)$/u.exec(line); if (found) facts[found[1]] = found[2]; }
     }
+    const commits = Number(facts.commits) || 0;
+    const screen = await hc.read(attempt.terminal, 25).catch(() => '');
+    return {
+      taskId: row.id, attempt: attempt.number, ...(row.kind ? { kind: row.kind } : {}), machine: attempt.machine, agent: attempt.agent, tier: attempt.tier,
+      minutesUsed: Math.round((now() - attempt.startedAt) / 6000) / 10, limitMinutes: limitOf(attempt), hardLimitMinutes: hardLimitOf(attempt),
+      canExtendByMinutes: Math.max(0, Math.min(hardLimitOf(attempt) - limitOf(attempt), budgets.maxMinutes - workerMinutes())),
+      extensionsSoFar: attempt.extensions ?? 0, attemptsUsed: row.attemptsUsed ?? 0, projectMinutesLeft: Math.max(0, budgets.maxMinutes - workerMinutes()),
+      verifiedByEngine: {
+        commitsOnBranch: commits, commitsNotPushed: Number(facts.unpushed) || 0, uncommittedFiles: Number(facts.uncommitted) || 0,
+        checkpointAvailable: commits > 0,
+        ...(commits > 0 ? { lastCommit: facts.subject ?? '', minutesSinceLastCommit: Math.round((Number(facts.age) || 0) / 60) } : {}),
+        ...(facts.evidence ? { evidenceFileWritten: facts.evidence === 'yes' } : {}),
+        ...(headScore() ? { integrationScore: headScore().score, bestScore: bestScore().score } : {}),
+      },
+      workerScreenUnverified: tail(screen, 800),
+      ...(row.kind === 'baseline' ? { advice: 'This is the baseline. Prefer stopping it and making the task simpler (plan_write) over giving it more time.' } : {}),
+    };
+  }
+
+  const pendingDecisions = () => running().filter(attempt => attempt.decision).map(attempt => ({ ...attempt.decision.report,
+    decideWithinMinutes: Math.max(0, Math.round((attempt.decision.deadline - now()) / 6000) / 10),
+    ifUndecided: 'the worker is stopped and whatever it has committed is checked with the acceptance command' }));
+
+  // Ends an attempt. Normally the worker has stopped by itself and its branch is verified. `stopped` is for a worker still
+  // running at its time limit: it is stopped first and its commits pushed for it, then either checked like any result
+  // ('limit': a decision ran out, the hard limit, or the Supervisor chose submit) or set aside unchecked ('stop').
+  async function settle(attempt, { stopped, why } = {}) {
+    const row = task(attempt.taskId);
     // The views go first: a herdr pane still attached to a terminal that is killed under it can leave herdr's screen stuck.
-    await workspaces?.close(attempt.workspaces).catch(() => {});
-    await hc.kill(attempt.terminal);
+    const stopWorker = async () => { await workspaces?.close(attempt.workspaces).catch(() => {}); await hc.kill(attempt.terminal); };
     // A worker stopped before it pushed (out of time, or it just ended) may have finished steps committed in its worktree.
-    // Push them to its branch, so the next attempt takes them over instead of starting again. Uncommitted files stay.
-    if (!result.ok && attempt.worktree) {
-      await hc.exec(attempt.machine, `cd ${shq(attempt.worktree)} && git push -q origin ${shq(`HEAD:refs/heads/${attempt.branch}`)}`,
-        { timeoutMs: 120_000 }).catch(() => {});
+    // Push them to its branch, so they can be checked, or taken over by the next attempt. Uncommitted files stay.
+    const pushLeftovers = async () => {
+      if (attempt.worktree) await hc.exec(attempt.machine, `cd ${shq(attempt.worktree)} && git push -q origin ${shq(`HEAD:refs/heads/${attempt.branch}`)}`, { timeoutMs: 120_000 }).catch(() => {});
+    };
+    const used = Math.round((now() - attempt.startedAt) / 6000) / 10;
+    let screen = '';
+    let result;
+    if (stopped) {
+      screen = await hc.read(attempt.terminal, 25).catch(() => '');
+      await stopWorker();
+      await pushLeftovers();
+      if (stopped === 'stop') {
+        result = { ok: false, timedOut: true, reason: `stopped by the supervisor after ${used} minutes${why ? ` (${why})` : ''}; its commits are kept on its branch for the next attempt` };
+      } else {
+        result = await verify(row, attempt);
+        if (!result.ok) Object.assign(result, { timedOut: true, reason: `no accepted result after ${used} minutes; the worker was stopped and what it had committed was checked: ${result.reason}` });
+      }
+    } else {
+      result = await verify(row, attempt);
+      if (!result.ok) screen = await hc.read(attempt.terminal, 25).catch(() => '');
+      await stopWorker();
+      if (!result.ok) await pushLeftovers();
     }
+    if (!result.ok && screen.trim()) result.reason += `\nLast lines of the worker's terminal:\n${tail(screen, 800)}`;
+    delete attempt.decision;
     attempt.endedAt = now();
     attempt.outcome = result.ok ? 'done' : 'failed';
     if (result.ok) {
@@ -845,8 +907,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     } else {
       attempt.reason = result.reason;
       if (result.timedOut) attempt.timedOut = true;
-      // The next attempt, and any after a replan, runs one tier higher than this one did.
-      row.floor = Math.min(TIERS.length - 1, Math.max(row.floor ?? 0, TIERS.indexOf(attempt.tier ?? DEFAULT_TIER) + 1));
+      // The next attempt, and any after a replan, runs one tier higher than this one did. Running out of time is not a
+      // sign that the model was too weak, so it does not raise the tier.
+      if (!result.timedOut) row.floor = Math.min(TIERS.length - 1, Math.max(row.floor ?? 0, TIERS.indexOf(attempt.tier ?? DEFAULT_TIER) + 1));
       row.status = row.attemptsUsed >= budgets.maxAttempts ? 'failed' : 'pending';
       row.note = `attempt ${attempt.number} on ${attempt.machine} failed: ${result.reason.split('\n')[0].slice(0, 200)}`;
     }
@@ -865,6 +928,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return {
       goal: state.goal, ...(state.spec ? { spec: state.spec } : {}), complete, ...(state.stopped && !complete ? { stopped: state.stopped.reason } : {}),
       ...(warning ? { warning } : {}),
+      ...(pendingDecisions().length ? { decisions: pendingDecisions() } : {}),
       ...(state.unusable && Object.keys(state.unusable).length ? { unusableAgents: state.unusable } : {}),
       ...(shared ? { sharedFolder: `${shared.path} on ${shared.machine}, copied to each worker's machine; a task writes large files to $PSV_SHARED/<task id>/` } : {}),
       maxFileMb,
@@ -920,7 +984,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }),
 
     // Starts workers. Without a task ID every ready task is placed on the least busy machine that satisfies its needs.
-    dispatch: ({ taskId, machine, agent } = {}) => exclusive(async () => {
+    dispatch: ({ taskId, machine, agent, minutes } = {}) => exclusive(async () => {
       await adoptPlanFile();
       checkBudgets();
       requireThat(!state.stopped, 'STOPPED', `The supervisor has stopped: ${state.stopped?.reason}`);
@@ -949,7 +1013,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
               const { choice, reasons } = chooseMachine(row, machines, machine, option.agent);
               if (!choice) { tierTried.push(`${label}: ${reasons.join('; ') || `no machine named ${machine}`}`); break; }
               try {
-                const attempt = await startAttempt(row, choice, tier, option);
+                const attempt = await startAttempt(row, choice, tier, taskId !== undefined && minutes ? { ...option, minutes } : option);
                 dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, tier: attempt.tier, terminal: attempt.terminal, branch: attempt.branch });
                 placed = true;
                 break;
@@ -978,8 +1042,23 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const open = running();
       const settled = [];
       if (open.length) {
-        const overdue = open.filter(attempt => now() - attempt.startedAt > limitOf(attempt) * 60_000);
-        const ended = new Set(overdue);
+        // A worker at its time limit is not stopped: it keeps running while the Supervisor, given what the engine can
+        // verify about its progress, decides (the decide operation). It is stopped here only when no decision came in
+        // time or the attempt has reached its hard limit, and then whatever it committed is still checked.
+        const expired = new Set();
+        const fresh = [];
+        for (const attempt of open) {
+          if (now() - attempt.startedAt <= limitOf(attempt) * 60_000) continue;
+          if (attempt.decision) { if (now() >= attempt.decision.deadline) expired.add(attempt); continue; }
+          if (limitOf(attempt) >= hardLimitOf(attempt) || workerMinutes() >= budgets.maxMinutes) { expired.add(attempt); continue; }
+          const report = await progressReport(attempt);
+          attempt.decision = { at: now(), deadline: Math.min(now() + budgets.decisionMinutes * 60_000, attempt.startedAt + hardLimitOf(attempt) * 60_000), report };
+          await journal({ type: 'decision_needed', ...report });
+          fresh.push(attempt);
+        }
+        if (fresh.length) await save();
+        const overdue = [...expired, ...fresh];
+        const ended = new Set(expired);
         const blocked = new Set();
         if (!overdue.length) {
           const abort = new AbortController();
@@ -1018,10 +1097,40 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         }
         for (const attempt of open) {
           if (!ended.has(attempt)) continue;
-          settled.push(await settle(attempt, overdue.includes(attempt)
-            ? { ok: false, timedOut: true, reason: `no result after ${limitOf(attempt)} minutes; the worker was stopped` } : undefined));
+          settled.push(await settle(attempt, expired.has(attempt) ? { stopped: 'limit' } : undefined));
         }
       }
+      return { settled, ...summary() };
+    }),
+
+    // The Supervisor's decision about a worker that reached its time limit (see collect). extend: it keeps running for up
+    // to `minutes` more, within the attempt's hard limit and the project's time budget. submit: it is stopped and what it
+    // committed is checked. stop: it is stopped and its commits kept for a later attempt, unchecked. A decision applies
+    // only to the attempt it was asked about, and only once.
+    decide: ({ taskId, action, minutes, reason, attempt: number } = {}) => exclusive(async () => {
+      await adoptPlanFile();
+      const attempt = running().find(candidate => candidate.taskId === taskId && candidate.decision);
+      requireThat(attempt && (number === undefined || number === attempt.number), 'NO_DECISION_PENDING',
+        `No decision is pending for ${taskId}${number === undefined ? '' : ` attempt ${number}`}: the worker may have finished, or the time to decide ran out. Call collect.`);
+      requireThat(['extend', 'submit', 'stop'].includes(action), 'INVALID_DECISION', 'action must be extend, submit or stop');
+      const why = typeof reason === 'string' ? reason.trim().slice(0, 300) : '';
+      const record = { taskId, number: attempt.number, action, ...(why ? { reason: why } : {}) };
+      if (action === 'extend') {
+        const room = Math.min(hardLimitOf(attempt) - limitOf(attempt), budgets.maxMinutes - workerMinutes());
+        requireThat(Number(minutes) > 0, 'INVALID_DECISION', 'extend needs minutes greater than 0');
+        requireThat(room > 0, 'CANNOT_EXTEND', `${taskId} cannot be extended: it is at its hard limit of ${hardLimitOf(attempt)} minutes or the project's time budget is used up. Choose submit or stop.`);
+        const granted = Math.min(Number(minutes), room);
+        // Counted from now: the time spent waiting for this decision is not taken out of the extension.
+        attempt.limitMinutes = Math.min(hardLimitOf(attempt), (now() - attempt.startedAt) / 60_000 + granted);
+        attempt.extensions = (attempt.extensions ?? 0) + 1;
+        delete attempt.decision;
+        await journal({ type: 'decided', ...record, minutes: granted, limitMinutes: attempt.limitMinutes });
+        await save();
+        await hc.send?.(attempt.terminal, `Your time limit was reached and you have been given ${Math.round(granted * 10) / 10} more minutes, counted from now; after that you are stopped. Commit and push what works now, then finish what is left.${why ? ` From the supervisor: ${why}` : ''}`).catch(() => {});
+        return { extended: { taskId, attempt: attempt.number, minutes: granted, limitMinutes: attempt.limitMinutes, hardLimitMinutes: hardLimitOf(attempt) }, ...summary() };
+      }
+      await journal({ type: 'decided', ...record });
+      const settled = [await settle(attempt, { stopped: action === 'stop' ? 'stop' : 'limit', why })];
       return { settled, ...summary() };
     }),
 
@@ -1037,11 +1146,13 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         if (!open.length) return { reason: 'idle' };
         const at = now();
         const blockedUntil = attempt => attempt.blockedSince + budgets.blockedMinutes * 60_000;
-        if (open.some(attempt => at - attempt.startedAt > limitOf(attempt) * 60_000)) return { reason: 'overdue' };
+        // Past its limit: the Supervisor is asked once ('overdue'); after that only the decision running out is news.
+        if (open.some(attempt => attempt.decision && at >= attempt.decision.deadline)) return { reason: 'expired' };
+        if (open.some(attempt => !attempt.decision && at - attempt.startedAt > limitOf(attempt) * 60_000)) return { reason: 'overdue' };
         if (open.some(attempt => attempt.blockedSince && at >= blockedUntil(attempt))) return { reason: 'blocked' };
         // A worker at a question answers a wait at once, so it is checked every so often instead of waited on.
         const blocked = open.filter(attempt => attempt.blockedSince);
-        const deadlines = [...open.map(attempt => attempt.startedAt + limitOf(attempt) * 60_000 + 250),
+        const deadlines = [...open.map(attempt => (attempt.decision ? attempt.decision.deadline : attempt.startedAt + limitOf(attempt) * 60_000) + 250),
           ...blocked.map(attempt => Math.min(blockedUntil(attempt) + 1000, at + POLL_BLOCKED_MS))];
         const seconds = Math.min(Math.max(Math.ceil((Math.min(...deadlines) - at) / 1000), 1), 540);
         const abort = new AbortController();

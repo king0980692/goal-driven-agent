@@ -59,6 +59,10 @@ export function createHc({ binary = 'hc' } = {}) {
       const result = await run(binary, ['read', '--lines', String(lines), terminal]);
       return result.code === 0 ? result.stdout : '';
     },
+    // Pastes text into the terminal's program and presses enter.
+    async send(terminal, text) {
+      parse(await run(binary, ['send', '--json', terminal, text]), 'send');
+    },
     async keys(terminal, keys) {
       parse(await run(binary, ['keys', '--json', terminal, ...keys]), 'keys');
     },
