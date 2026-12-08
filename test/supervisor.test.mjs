@@ -608,6 +608,8 @@ test('the score is read from a bare number, or the one number on a labelled last
 
 test('the regression command: a merge that makes a test fail that passed before is refused, a rename is not', async t => {
   assert.deepEqual([...testResults('ok 1 - a\n    not ok 2 - b\nok 3 - c # SKIP\nPASS d\nFAIL: e\nok 4 - b').passed], ['a', 'd']);
+  assert.deepEqual(testResults('✔ AC-01 lists products (12.5ms)\n  ✖ AC-02 adds to cart (3ms)\nℹ pass 1\n✖ failing tests:\n✖ AC-02 adds to cart (3ms)'),
+    { passed: new Set(['AC-01 lists products']), failed: new Set(['AC-02 adds to cart', 'failing tests:']) });
   const { open, repo } = fixture(t, { budgets: { maxAttempts: 1 } });
   const engine = await open();
   // Every committed .txt file is a test; a file named BROKEN-<x>.txt makes test <x>.txt fail.

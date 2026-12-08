@@ -88,7 +88,7 @@ export function normalizeObjective(objective) {
 
 // The project's regression command, when it has a test suite: the engine runs it on every merged result and refuses a
 // merge that turns a test it saw passing into a failing one. The command reports each test on a line of its own, as TAP
-// ("ok 3 - name", "not ok 4 - name") or as "PASS name" / "FAIL name"; its exit code is not used, since a suite that is
+// ("ok 3 - name", "not ok 4 - name"), as "PASS name" / "FAIL name", or as node --test's default "✔ name" / "✖ name"; its exit code is not used, since a suite that is
 // only partly built fails as a whole.
 export function normalizeRegression(regression) {
   requireThat(regression && typeof regression === 'object' && !Array.isArray(regression), 'INVALID_PLAN', 'The regression must be an object');
@@ -103,7 +103,9 @@ export function testResults(output) {
   for (const line of String(output ?? '').split('\n')) {
     const tap = /^\s*(not ok|ok)\b\s*\d*\s*(?:-\s*)?(.*?)\s*$/iu.exec(line);
     const plain = tap ? undefined : /^\s*(PASS|FAIL)(?:\s*[:\-]\s*|\s+)(.+?)\s*$/u.exec(line);
-    const found = tap ?? plain;
+    // node --test's default (spec) reporter: "✔ name (12ms)", "✖ name (3ms)".
+    const spec = tap || plain ? undefined : /^\s*(✔|✖)\s+(.+?)(?:\s+\([\d.]+m?s\))?\s*$/u.exec(line);
+    const found = tap ?? plain ?? (spec && [spec[0], spec[1] === '✔' ? 'ok' : 'not ok', spec[2]]);
     if (!found) continue;
     let name = found[2];
     if (/#\s*(SKIP|TODO)\b/iu.test(name)) continue;
