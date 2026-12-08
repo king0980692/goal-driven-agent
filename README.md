@@ -27,13 +27,25 @@ pi-supervisor reset            # 清除這個資料夾的目標、plan.md 與所
 
 Worker 執行期間 Supervisor 不會反覆呼叫模型輪詢:它結束這一輪後閒置,由 extension 透過 `hc wait` 盯著所有機器上的 Worker,直到有 Worker 停下、卡在問題太久或超過時間上限,才送一則訊息喚醒它去驗收。在 Supervisor 按 Esc 中斷這一輪就等於暫停:它不會被喚醒,直到你再輸入。
 
+### 先有 baseline,再逐步改進
+
+計畫的第一個任務是 `類型: baseline`:把整個流程從頭到尾跑通、交出符合規格的最終成果,再簡陋都可以。它通過驗收之前,只會派它和它依賴的任務;通過之後 `psv/integration` 隨時都有一份可交付的成果。
+
+結果事先無法確定的改進(候選模型、最佳化、替代做法)是 `類型: experiment`。實驗照描述跑完、驗收通過,並提交 `experiments/<id>.json`(假設、評估協定、baseline 與實測指標、結果、重現指令、結論)就算完成,負面結果也一樣,不會擋住後面的任務。證據一律進 `psv/integration`(engine 會在 `engine` 欄位補上自己驗證的事實);程式只有在結果值得時才合併,否則留在分支 `psv/candidates/<id>`。`依賴` 一個實驗指的是它的證據;真的需要它的程式已在主幹上才能做的任務用 `需合併`。沒交出有效證據或驗收失敗是執行失敗,照常重試。
+
+目標是把一個數字做到最好時,計畫可以帶一個 `## 指標`:印出該數字的指令、方向、協定名稱、最小改善與容許退步。engine 每次合併前都在合併後的乾淨 checkout 自己跑這個指令,不採信 Worker 回報的數字:記錄 baseline 的分數;實驗只有比主幹好過最小改善才合併;一般任務退步超過容許值就不合併;驗證過最好的 commit 留在分支 `psv/best`。分數只在同一個協定名稱下互相比較。指令失敗時什麼都不會被更新。沒有指標的專案照舊運作。
+
+### 時間上限是決策點
+
+Worker 到達時間上限時不會被直接砍掉。`collect` 會把它列在 `decisions`,附上 engine 驗證過的進度(分支上的 commit 數、是否已推送、距離上次 commit 多久)和 Worker 的畫面(未驗證),由 Supervisor 用 `decide` 決定:`extend` 延長(不超過起始上限的 `maxExtendFactor` 倍,預設 2,也不超過專案剩餘的時間預算)、`submit` 停下並驗收它已提交的內容、`stop` 停下並保留 commit 給下一次嘗試。`decisionMinutes`(預設 10 分鐘)內沒有決定,或到達硬上限,Worker 會被停下,已 commit 的內容仍會推送並驗收;這一步由 extension 執行,不需要模型回應。超時不再自動把下次的時間乘 1.5,也不再升 tier:要多給時間,由 Supervisor 在 `dispatch` 時用 `minutes` 指定。
+
 每次派工會在 Worker 所在機器的 herdr 以 git worktree 開啟該任務的 workspace,顯示該 Worker 的 terminal;同一專案的任務都歸在一個以專案命名的 workspace 底下,它本身的 pane 顯示該專案 `plan.md` 的執行狀況(各任務狀態、所在機器與 agent、預算用量),由 Supervisor 每次更新進度時寫到該機器的專案資料夾;最後一個任務結束時一併關閉。只在 Worker 所在的機器開啟,執行 Supervisor 的這台不會開。任務驗收後自動關閉。Worker 的 terminal 帶有 `herdr-native.hidden=1` 標籤,herdr 不會把它加進你原有的 workspace。該機器沒有執行中的 herdr 時略過,也可在 `config.json` 設 `"workspaces": false` 關閉。
 
 在一般資料夾執行時,`pi-supervisor` 會自動 `git init` 並建立一個空的首次 commit(家目錄、`/` 與系統暫存目錄除外)。Worker 只看得到已 commit 的內容,資料夾裡既有但未提交的檔案需要你先自行提交。
 
 repo 有 `origin` 時,所有機器都從 `origin` 取得程式碼並推回分支。沒有 `origin` 時,Supervisor 會透過 SSH 在每台機器的 `~/.pi-supervisor/hub/` 放一份 bare repo 來交換分支。
 
-預設預算:每個任務 3 次嘗試、連續改寫計畫 3 次、總共 40 次派工、Worker 執行時間合計 480 分鐘、單一 Worker 60 分鐘、單次驗收 15 分鐘。
+預設預算:每個任務 3 次嘗試、連續改寫計畫 3 次、總共 40 次派工、Worker 執行時間合計 480 分鐘、單一 Worker 60 分鐘、單次驗收 15 分鐘。`plan.md` 開頭的 `> ` 幾行是目前狀況:baseline 是否通過、主幹與最佳分數、未合併的實驗、預算用量;`pi-supervisor status` 也有同樣的資訊(`baseline`、`scores`、`decisions`)。
 
 `~/.config/pi-supervisor/config.json`(皆為選填):
 
