@@ -131,9 +131,9 @@ if (args[0] === 'reset') {
   const { projectKeyOf } = await import(join(source, 'supervisor-engine.mjs'));
   const { readFileSync, rmSync } = await import('node:fs');
   const hc = createHc();
-  const key = projectKeyOf(repo);
   let state = { attempts: [] };
   try { state = JSON.parse(readFileSync(join(repo, '.pi-supervisor', 'state.json'), 'utf8')); } catch { /* nothing recorded */ }
+  const key = state.key ?? projectKeyOf(repo);
   const branches = (quietly('-C', repo, 'for-each-ref', '--format=%(refname)', 'refs/heads/psv/', 'refs/remotes/psv-worker/') ?? '').split('\n').filter(Boolean);
   const live = state.attempts.filter(attempt => attempt.outcome === undefined);
   const machines = [...new Set([LOCAL, ...state.attempts.map(attempt => attempt.machine)])];

@@ -9,7 +9,7 @@ import { parseProbe } from '../src/machines.mjs';
 import { normalizeObjective, parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
 import { createWorkspaces } from '../src/herdr-workspace.mjs';
 import { nextNudge } from '../src/pi-supervisor-extension.mjs';
-import { BEST, createEngine, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
+import { BEST, createEngine, projectKeyOf, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 
@@ -354,6 +354,34 @@ test('the objective needs a real threshold, and a merge that changes the score m
   const fresh = (await engine.collect({ waitSeconds: 30 })).settled[0];
   assert.deepEqual([fresh.experiment, fresh.integrated], ['positive', true]);
   assert.deepEqual([git(repo, 'show', `${BEST}:score.txt`), git(repo, 'show', `${BEST}:out.txt`)], ['0.90', '0.90'], 'the best commit holds the deliverable its code produces');
+});
+
+test('a new run in the same folder does not meet what an earlier run left on the machines', async t => {
+  const { open, repo, root, hc } = fixture(t, { shared: true });
+  const first = await open();
+  await first.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_SHARED' })] });
+  await first.dispatch();
+  assert.equal((await first.collect({ waitSeconds: 30 })).complete, true);
+  assert.equal((await open()).projectKey, first.projectKey, 'the same run keeps its name across restarts');
+  assert.ok(existsSync(join(root, 'shared', first.projectKey, 'T1', 'model.bin')));
+
+  // The folder is started over without `reset`: the run's records and branches go, what it left elsewhere stays.
+  rmSync(join(repo, '.pi-supervisor'), { recursive: true });
+  rmSync(join(repo, 'plan.md'));
+  for (const ref of git(repo, 'for-each-ref', '--format=%(refname)', 'refs/heads/psv/').split('\n')) git(repo, 'update-ref', '-d', ref);
+  const second = await open();
+  assert.notEqual(second.projectKey, first.projectKey);
+  await second.writePlan({ goal: 'g', tasks: [taskOf('T1')] });
+  await second.dispatch();
+  assert.equal((await second.collect({ waitSeconds: 30 })).complete, true);
+  assert.ok(!existsSync(join(root, 'shared', second.projectKey, 'T1', 'model.bin')), 'the earlier run\'s results are not in the new shared folder');
+  assert.ok(hc.started.at(-1).cwd.includes(second.projectKey));
+
+  // A run recorded before keys carried the run ID keeps its old name.
+  const statePath = join(repo, '.pi-supervisor', 'state.json');
+  const { key, ...old } = JSON.parse(readFileSync(statePath, 'utf8'));
+  writeFileSync(statePath, JSON.stringify(old));
+  assert.equal((await open()).projectKey, projectKeyOf(repo));
 });
 
 test('work in flight survives a supervisor restart', async t => {

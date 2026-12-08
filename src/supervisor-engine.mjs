@@ -106,7 +106,9 @@ function command(file, args, { cwd, timeoutMs, env } = {}) {
   });
 }
 
-// Names this repository's checkouts and copies on every machine.
+// Names this repository's checkouts and copies on every machine. A run started now adds its own run ID (state.key), so
+// a new run in a folder of the same path never meets what an earlier run left on a machine: an old repository copy
+// rejects the new integration branch, and an old shared folder holds another run's results.
 export const projectKeyOf = repo => `${basename(repo).toLowerCase().replace(/[^a-z0-9]+/gu, '-').slice(0, 24)}-${hash(repo).slice(0, 8)}`;
 
 // Owns the durable state of one goal in one git repository: the plan, every worker attempt, and the budgets.
@@ -158,7 +160,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   };
   const shared = localOnly || config.shared?.machine ? {
     machine: localOnly ? LOCAL : config.shared.machine,
-    path: `${String(config.shared?.root ?? 'psv-shared').replace(/\/+$/u, '')}/${projectKeyOf(repo)}`,
+    path: undefined,   // set below, once the run's key is known
     ssh: localOnly ? undefined : config.shared?.ssh,
   } : undefined;
   // The folder in a shell command on the machine: a relative root is under the home folder.
@@ -194,14 +196,16 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     await appendFile(exclude, (excluded && !excluded.endsWith('\n') ? '\n' : '') + '.pi-supervisor/\n');
   }
   const origin = (await git(['remote', 'get-url', 'origin'])).stdout.trim() || undefined;
-  const projectKey = projectKeyOf(repo);
-
   let state;
   try { state = JSON.parse(await readFile(statePath, 'utf8')); } catch (error) {
     requireThat(error.code === 'ENOENT', 'CORRUPT_STATE', `Cannot read ${statePath}: ${error.message}`);
-    state = { schema: 1, runId: randomBytes(2).toString('hex'), goal: '', tasks: [], attempts: [],
+    const runId = randomBytes(2).toString('hex');
+    state = { schema: 1, runId, key: `${projectKeyOf(repo)}-${runId}`, goal: '', tasks: [], attempts: [],
       counters: { dispatches: 0, replans: 0 }, createdAt: now() };
   }
+  // A run recorded before keys carried the run ID keeps the name its checkouts already have.
+  const projectKey = state.key ?? projectKeyOf(repo);
+  if (shared) shared.path = `${String(config.shared?.root ?? 'psv-shared').replace(/\/+$/u, '')}/${projectKey}`;
   let warning;
   let queue = Promise.resolve();
   const exclusive = operation => {
