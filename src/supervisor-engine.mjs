@@ -25,7 +25,7 @@ export const DEFAULT_BUDGETS = Object.freeze({
   maxExtendFactor: 2,    // extensions can take an attempt to at most this many times the limit it started with
   exploreShare: 0.5,     // with an objective, a finished plan is not the end until this share of the dispatch or time budget is used,
   maxReminders: 2,       // times a worker that ended its turn with nothing pushed is told to carry on, before the attempt fails
-  maxHomeChecks: 2,      // times a finished run with tests failing on the user's own machine is sent back to fix them
+  maxHomeChecks: 2,      // failing checks on the user's own machine before a finished run completes anyway, with a warning
   maxStaleExperiments: 6, // or this many experiments in a row ended without earning a merge
 });
 // What each tier changes for a worker, from config.json tiers.<tier>: the agent, the model (passed with --model) and the
@@ -959,7 +959,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
 
   function notAtHome() {
     const check = state.homeCheck;
-    if (!check || check.commit !== state.passing?.commit || !check.failing.length || (state.homeChecks ?? 0) > budgets.maxHomeChecks) return undefined;
+    if (!check || check.commit !== state.passing?.commit || !check.failing.length || (state.homeChecks ?? 0) >= budgets.maxHomeChecks) return undefined;
     if (!state.tasks.length || state.tasks.some(row => row.status !== 'done')) return undefined;
     return `Every task is done, but the project does not work on this machine (${check.platform}), where the Supervisor runs and the user will run it: `
       + `${check.failing.length} test(s) that pass on the workers' machines fail here: ${check.failing.slice(0, 10).join('; ')}${check.failing.length > 10 ? '; …' : ''}. `
