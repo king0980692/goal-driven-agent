@@ -808,7 +808,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
           let finished = false;
           const waits = open.map(attempt => hc.wait(attempt.terminal, seconds, abort.signal).then(
             result => {
-              if (finished || result.reason === 'timeout') return;
+              if (finished) return;
+              // Still working through the whole wait: whatever question it was stuck at is behind it.
+              if (result.reason === 'timeout') { delete attempt.blockedSince; return; }
               // A worker stopped at a question has not finished. Agents time such prompts out themselves, so it is
               // left alone for a while and only counted as ended if it stays stuck.
               if (result.status === 'blocked' && result.exit_code == null) {
@@ -844,6 +846,56 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       }
       return { settled, ...summary() };
     }),
+
+    // Waits, without holding the engine, until collect has something to settle: a running worker stopped, stayed at a
+    // question past the blocked limit, or ran past its time limit. Returns { reason } with 'ended', 'blocked', 'overdue',
+    // 'idle' (nothing is running) or 'aborted'. The extension uses it to wake an idle Supervisor only when there is news,
+    // instead of the model calling collect over and over. It never settles anything itself.
+    watch: async ({ signal } = {}) => {
+      const POLL_BLOCKED_MS = 30_000;
+      for (;;) {
+        if (signal?.aborted) return { reason: 'aborted' };
+        const open = running();
+        if (!open.length) return { reason: 'idle' };
+        const at = now();
+        const blockedUntil = attempt => attempt.blockedSince + budgets.blockedMinutes * 60_000;
+        if (open.some(attempt => at - attempt.startedAt > limitOf(attempt) * 60_000)) return { reason: 'overdue' };
+        if (open.some(attempt => attempt.blockedSince && at >= blockedUntil(attempt))) return { reason: 'blocked' };
+        // A worker at a question answers a wait at once, so it is checked every so often instead of waited on.
+        const blocked = open.filter(attempt => attempt.blockedSince);
+        const deadlines = [...open.map(attempt => attempt.startedAt + limitOf(attempt) * 60_000 + 250),
+          ...blocked.map(attempt => Math.min(blockedUntil(attempt) + 1000, at + POLL_BLOCKED_MS))];
+        const seconds = Math.min(Math.max(Math.ceil((Math.min(...deadlines) - at) / 1000), 1), 540);
+        const abort = new AbortController();
+        const stop = () => abort.abort();
+        signal?.addEventListener('abort', stop, { once: true });
+        let news;
+        const waits = open.filter(attempt => !attempt.blockedSince).map(attempt => hc.wait(attempt.terminal, seconds, abort.signal).then(
+          result => {
+            if (result.reason === 'timeout') return;
+            if (result.status === 'blocked' && result.exit_code == null) attempt.blockedSince ??= now();
+            else news = 'ended';
+          },
+          // A terminal that can no longer be waited on has ended, unless this wait was called off.
+          () => { if (!abort.signal.aborted) news = 'ended'; }));
+        try {
+          await Promise.race([...waits, new Promise(resolve => {
+            const timer = setTimeout(resolve, seconds * 1000 + 500);
+            abort.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+          })]);
+        } finally {
+          abort.abort();
+          signal?.removeEventListener('abort', stop);
+        }
+        if (news) return { reason: news };
+        for (const attempt of blocked) {
+          const info = await hc.get(attempt.terminal).catch(() => ({ state: 'finished' }));
+          if (info.state !== 'live') return { reason: 'ended' };
+          // hc get gives the agent's status as { app, state }; hc wait and hc ls give it as a word.
+          if ((info.status?.state ?? info.status) !== 'blocked') delete attempt.blockedSince;
+        }
+      }
+    },
 
     // Operator-only: lifts a stop and starts the budgets again. The model has no tool for this.
     resume: () => exclusive(async () => {

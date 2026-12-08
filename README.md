@@ -25,6 +25,8 @@ pi-supervisor reset            # 清除這個資料夾的目標、plan.md 與所
 4. Supervisor 把分支合併到乾淨的 checkout,並在該任務所派往的機器上執行驗收指令(因此能用到任務 `needs` 的工具,如 GPU 或 Linux;遠端驗收單次上限 9 分鐘)。通過才推進 `psv/integration`;Worker 的自述不算數。你自己的分支不會被更動。
 5. 失敗的任務自動重派,用完次數後由 Supervisor 改寫計畫。達到預算上限即停止,以 `/supervisor-resume` 解除。
 
+Worker 執行期間 Supervisor 不會反覆呼叫模型輪詢:它結束這一輪後閒置,由 extension 透過 `hc wait` 盯著所有機器上的 Worker,直到有 Worker 停下、卡在問題太久或超過時間上限,才送一則訊息喚醒它去驗收。在 Supervisor 按 Esc 中斷這一輪就等於暫停:它不會被喚醒,直到你再輸入。
+
 每次派工會在 Worker 所在機器的 herdr 以 git worktree 開啟該任務的 workspace,顯示該 Worker 的 terminal;同一專案的任務都歸在一個以專案命名的 workspace 底下,它本身的 pane 顯示該專案 `plan.md` 的執行狀況(各任務狀態、所在機器與 agent、預算用量),由 Supervisor 每次更新進度時寫到該機器的專案資料夾;最後一個任務結束時一併關閉。只在 Worker 所在的機器開啟,執行 Supervisor 的這台不會開。任務驗收後自動關閉。Worker 的 terminal 帶有 `herdr-native.hidden=1` 標籤,herdr 不會把它加進你原有的 workspace。該機器沒有執行中的 herdr 時略過,也可在 `config.json` 設 `"workspaces": false` 關閉。
 
 在一般資料夾執行時,`pi-supervisor` 會自動 `git init` 並建立一個空的首次 commit(家目錄、`/` 與系統暫存目錄除外)。Worker 只看得到已 commit 的內容,資料夾裡既有但未提交的檔案需要你先自行提交。

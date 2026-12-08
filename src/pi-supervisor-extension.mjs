@@ -49,10 +49,12 @@ export function supervisorTools(engine) {
       run: params => engine.dispatch(params),
     },
     collect: {
-      description: 'Wait until a running worker stops, then merge its branch into a clean checkout and run the task\'s acceptance command. ' +
-        'Returns the verified outcome of each finished worker. A wait that ends with nothing settled is normal: call it again.',
-      parameters: schema({ waitSeconds: { type: 'integer', description: 'How long to wait, 1 to 600. Default 170.' } }),
-      run: params => engine.collect(params),
+      description: 'Merge the branch of every worker that has stopped into a clean checkout and run the task\'s acceptance command. ' +
+        'Returns the verified outcome of each finished worker. When none has stopped it waits up to waitSeconds and returns nothing settled. ' +
+        'Do not call it again and again to wait: while workers run and nothing else is to be done, end your turn. ' +
+        'You are woken with a message as soon as a worker stops, and then call collect.',
+      parameters: schema({ waitSeconds: { type: 'integer', description: 'How long to wait when no worker has stopped, 1 to 600. Default 30.' } }),
+      run: params => engine.collect({ waitSeconds: 30, ...params }),
     },
   };
 }
@@ -60,16 +62,16 @@ export function supervisorTools(engine) {
 const progressOf = status => JSON.stringify([status.tasks.map(row => [row.id, row.status, row.attemptsUsed]),
   status.running.length, status.budgets.dispatchesUsed, status.budgets.replansUsed]);
 
-// Decides whether an idle supervisor should be sent back to work, and with what instruction.
+// Decides whether a supervisor about to stop should be sent back to work, and with what instruction. While workers run
+// and nothing else is to be done it is let stop: the worker watch (below) wakes it when a worker stops.
 export function nextNudge(status, memory) {
   if (!status.goal || status.complete || status.stopped) return undefined;
   const progress = progressOf(status);
   memory.idle = progress === memory.progress ? (memory.idle ?? 0) + 1 : 0;
   memory.progress = progress;
-  // Waiting on workers changes nothing between checks, so only idleness without workers counts as being stuck.
-  if (!status.running.length && memory.idle >= 3) return undefined;
-  if (status.running.length) return 'Workers are still running. Call collect and act on the results.';
+  if (memory.idle >= 3) return undefined;
   if (status.tasks.some(row => row.ready)) return 'Tasks are ready. Call dispatch.';
+  if (status.running.length) return undefined;
   if (status.tasks.some(row => row.status === 'failed')) {
     return 'A task used all its attempts. Read the failure notes and call plan_write with a changed approach, then dispatch.';
   }
@@ -104,6 +106,42 @@ export default async function (pi) {
   }
 
   const memory = {};
+
+  // While the Supervisor is idle with workers running, one watch waits on them through hc (across machines) and wakes it
+  // with a message when collect has something to settle. A run started for any reason (the operator typing, plan-view's
+  // note, this wake-up) calls the watch off; an aborted run (Esc, the operator pausing) starts none.
+  let watching;
+  const stopWatching = () => { watching?.abort(); watching = undefined; };
+  const WAKE = {
+    ended: 'A worker has stopped. Call collect and act on the results.',
+    blocked: 'A worker has been stuck at a question too long. Call collect.',
+    overdue: 'A worker ran past its time limit. Call collect.',
+  };
+  async function watchWorkers() {
+    if (watching) return;
+    const controller = watching = new AbortController();
+    let result;
+    try {
+      const status = await engine.status();
+      if (!status.goal || status.complete || status.stopped || !status.running.length) result = { reason: 'idle' };
+      else result = await engine.watch({ signal: controller.signal });
+    } catch (error) {
+      // hc may be briefly unreachable: wait a minute so a broken watch does not wake the model in a loop.
+      await new Promise(resolve => { const timer = setTimeout(resolve, 60_000); controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); });
+      result = { reason: 'error', message: error.message };
+    }
+    if (watching !== controller || controller.signal.aborted) return;
+    watching = undefined;
+    if (result.reason === 'idle' || result.reason === 'aborted') return;
+    const content = WAKE[result.reason] ?? `Could not watch the workers (${result.message}). Call collect.`;
+    pi.sendMessage({ customType: 'pi-supervisor', content, display: true }, { triggerTurn: true, deliverAs: 'followUp' });
+  }
+  pi.on('agent_start', stopWatching);
+  pi.on('agent_settled', event => { if (!event.aborted) watchWorkers().catch(() => {}); });
+  // A Supervisor reopened without a message (pi-supervisor run again with no goal) still hears from its workers.
+  pi.on('session_start', () => { watchWorkers().catch(() => {}); });
+  pi.on('session_shutdown', stopWatching);
+
   pi.on('agent_before_settle', async event => {
     const nudge = nextNudge(await engine.status(), memory);
     if (!nudge) return;

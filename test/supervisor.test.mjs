@@ -300,7 +300,44 @@ test('an idle supervisor is sent back to work until the goal is complete, stoppe
   assert.match(nextNudge(base, memory), /dispatch/u);
   assert.equal(nextNudge(base, memory), undefined, 'three idle rounds without progress end the nudging');
   const waiting = { ...base, running: [{ taskId: 'T1' }], tasks: [{ id: 'T1', status: 'running', attemptsUsed: 1 }] };
-  for (let round = 0; round < 6; round++) assert.match(nextNudge(waiting, memory), /collect/u);
+  assert.equal(nextNudge(waiting, {}), undefined, 'running workers wake it themselves; it is not told to poll collect');
+  const more = { ...waiting, tasks: [...waiting.tasks, { id: 'T2', status: 'pending', attemptsUsed: 0, ready: true }] };
+  assert.match(nextNudge(more, {}), /dispatch/u);
+});
+
+test('watch returns when a worker stops, when one runs past its limit, and when called off, without settling anything', async t => {
+  const { open } = fixture(t, { budgets: { attemptMinutes: 0.01 } });
+  const engine = await open();
+  assert.deepEqual(await engine.watch(), { reason: 'idle' });
+
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_SLOW' })] });
+  await engine.dispatch();
+  const started = Date.now();
+  assert.deepEqual(await engine.watch(), { reason: 'overdue' }, 'a 0.6 second limit passes before the 3 second worker ends');
+  assert.ok(Date.now() - started < 2900);
+  assert.equal((await engine.status()).running.length, 1, 'watch settles nothing');
+
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 100);
+  assert.deepEqual(await engine.watch({ signal: controller.signal }), { reason: 'overdue' }, 'an overdue worker is reported before waiting');
+});
+
+test('watch wakes when a worker exits, well before its time limit', async t => {
+  const { open } = fixture(t);
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_SLOW' })] });
+  await engine.dispatch();
+  const controller = new AbortController();
+  const called = engine.watch({ signal: controller.signal });
+  assert.deepEqual(await called, { reason: 'ended' });
+  assert.equal((await engine.collect({ waitSeconds: 1 })).complete, true);
+
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1'), taskOf('T2', { description: 'Create T2.txt MODE_SLOW' })] });
+  await engine.dispatch();
+  const off = new AbortController();
+  const waiting = engine.watch({ signal: off.signal });
+  setTimeout(() => off.abort(), 200);
+  assert.deepEqual(await waiting, { reason: 'aborted' });
 });
 
 test('machine probes become tags', () => {
