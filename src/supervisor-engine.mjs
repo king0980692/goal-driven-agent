@@ -454,6 +454,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       ...(row.kind === 'experiment' ? [
         `- This task is an experiment: it is finished when you ran it as described and committed its evidence, whatever the result. Write ${evidencePath(row.id)} as one JSON object with: "hypothesis" (what was tried and expected), "evaluation_protocol" (data, split, seed, metric), "baseline_metrics" and "metrics" (objects of numbers you measured, on the same protocol), "outcome" ("positive", "negative" or "inconclusive"), "artifacts" (paths of large outputs${sharedPath ? ` under $PSV_SHARED/${row.id}/` : ''}), "reproduction_command" (one command that repeats the run) and "conclusion" (what was learned and what you would try next).`,
         '- A result worse than the baseline is a valid negative result: report it as measured and stop. Do not keep tuning to turn it positive, and do not change the evaluation to make it look better. The supervisor measures the result itself; your code is merged only if it earns it, and is otherwise kept on a branch with your evidence.',
+        ...(state.objective ? [`- Leave the candidate switched on by default in your branch, even when you measured it worse: the engine runs ${state.objective.command} on your branch exactly as it is, with no flags, and that run is the only result that counts. If you tried several variants, make the best one the default. A flag, setting or default that turns the candidate off means the engine measures the old pipeline, and a branch that scores exactly what the integration branch scores is refused unless the evidence gives "same_score_reason": why the candidate, switched on, really gives the same score.`] : []),
       ] : []),
       ...(state.objective?.deliverable ? [`- The project's score is measured with: ${state.objective.command}. If your change alters that score, regenerate ${state.objective.deliverable} with your code and commit it in the same branch, so the two always agree; a branch that changes the score but leaves that file as it was is refused.`] : []),
       ...(state.tasks.some(other => other.outcome) ? [`- Evidence of finished experiments is in experiments/<task id>.json. Code of an experiment that was not merged is on the branch ${CANDIDATES}/<task id>: git fetch -q origin ${CANDIDATES}/<task id> && git merge FETCH_HEAD (or read it with git show).`] : []),
@@ -765,8 +766,18 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       if (typeof evidence[key] !== 'string' || !evidence[key].trim()) return invalid(`must give "${key}" as text`);
     }
     if (!evidence.metrics || typeof evidence.metrics !== 'object' || Array.isArray(evidence.metrics)) return invalid('must give "metrics" as an object of measured numbers');
+    // A candidate that scores exactly what the integration branch scores was most likely not measured at all: the worker
+    // switched it off by default (often after finding it worse), so the score command ran the old pipeline. Its result is
+    // then only the worker's word, so it is not accepted, unless the evidence explains why the candidate, switched on,
+    // really gives the same score (it chose to change nothing, or its predictions came out identical).
+    if (score !== undefined && head && score === head.score
+        && !(typeof evidence.same_score_reason === 'string' && evidence.same_score_reason.trim())) {
+      return { ok: false, reason: `the engine measured ${state.objective.metric} ${score} on this branch, exactly the integration branch's score, so the score command (${state.objective.command}) most likely did not run the candidate. `
+        + 'Make the candidate the default in this branch (do not switch it off because it measured worse: the engine decides what is merged), commit and push. '
+        + 'If the candidate, switched on, really gives exactly the same score, say why in the evidence as "same_score_reason".' };
+    }
     const candidate = await gitOk(['rev-parse', ref], 'read the experiment branch');
-    const objective = state.objective;
+    const { metric, direction, protocol, command: scoreCommand, minImprovement } = state.objective ?? {};
     const gain = score !== undefined && head ? gainOf(score, head.score) : undefined;
     const integrated = earnsMerge(score, head);
     const outcome = gain === undefined ? evidence.outcome : integrated ? 'positive' : evidence.outcome === 'inconclusive' ? 'inconclusive' : 'negative';
@@ -774,8 +785,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     if (!integrated) await inScratch('reset', '-q', '--hard', base);
     const record = { ...evidence, engine: { task_id: row.id, attempt_id: `${row.id}-a${attempt.number}`, base_commit: base, candidate_commit: candidate,
       candidate_branch: `${CANDIDATES}/${row.id}`, integrated, outcome, machine: attempt.machine, recorded_at: new Date(now()).toISOString(),
-      ...(score !== undefined ? { metric: objective.metric, direction: objective.direction, evaluation_protocol: objective.protocol, score_command: objective.command,
-        verified_score: score, ...(head ? { integration_score: head.score, gain, minimum_improvement: objective.minImprovement } : {}) } : {}) } };
+      ...(score !== undefined ? { metric, direction, evaluation_protocol: protocol, score_command: scoreCommand,
+        verified_score: score, ...(head ? { integration_score: head.score, gain, minimum_improvement: minImprovement } : {}) } : {}) } };
     await mkdir(dirname(join(scratch, path)), { recursive: true });
     await writeFile(join(scratch, path), JSON.stringify(record, null, 2) + '\n');
     await inScratch('add', '-f', '--', path);

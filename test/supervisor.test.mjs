@@ -26,6 +26,7 @@ case "$prompt" in *MODE_EXP_NEG*) mkdir -p experiments; printf '{"hypothesis":"h
 case "$prompt" in *MODE_SCORE_*) printf '%s' "$prompt" | sed -n 's/.*MODE_SCORE_\\([0-9.]*\\).*/\\1/p' | head -1 > score.txt ;; esac
 case "$prompt" in *MODE_DELIVER*) cp score.txt out.txt ;; esac
 case "$prompt" in *MODE_NOSCORE*) rm -f score.txt ;; esac
+case "$prompt" in *MODE_EXP_SAME*) mkdir -p experiments; printf '{"hypothesis":"h","outcome":"negative","metrics":{"acc":0.8},"reproduction_command":"sh run.sh","conclusion":"no change","same_score_reason":"the tuned setting chose no correction"}' > "experiments/$id.json" ;; esac
 case "$prompt" in *MODE_EXP_BROKEN*) mkdir -p experiments; printf '{"outcome":"great"}' > "experiments/$id.json" ;; esac
 git add -A
 git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
@@ -499,21 +500,40 @@ test('with an objective, a finished plan is not complete until enough budget is 
   assert.match(based.explore, /0 experiment\(s\) in a row ended without a merge.*plan_write/u);
   assert.match(nextNudge(based, {}), /plan_write/u, 'the Supervisor is sent back to add experiments');
   assert.match(readFileSync(join(streak.repo, 'plan.md'), 'utf8'), /> 尚未結束：.*連續 0\/2 個實驗未合併/u);
-  assert.equal((await streak.add('flat', { kind: 'experiment', depends: ['base'], description: 'Create flat.txt MODE_EXP_NEG MODE_SCORE_0.80' })).complete, false);
+  assert.equal((await streak.add('flat', { kind: 'experiment', depends: ['base'], description: 'Create flat.txt MODE_EXP_NEG MODE_SCORE_0.801' })).complete, false);
   assert.equal((await streak.add('up', { kind: 'experiment', depends: ['base'], description: 'Create up.txt MODE_EXP_NEG MODE_SCORE_0.90' })).complete, false);
-  assert.equal((await streak.add('flat2', { kind: 'experiment', depends: ['base'], description: 'Create flat2.txt MODE_EXP_NEG MODE_SCORE_0.90' })).complete, false);
-  const ended = await streak.add('flat3', { kind: 'experiment', depends: ['base'], description: 'Create flat3.txt MODE_EXP_NEG MODE_SCORE_0.90' });
+  assert.equal((await streak.add('flat2', { kind: 'experiment', depends: ['base'], description: 'Create flat2.txt MODE_EXP_NEG MODE_SCORE_0.901' })).complete, false);
+  const ended = await streak.add('flat3', { kind: 'experiment', depends: ['base'], description: 'Create flat3.txt MODE_EXP_NEG MODE_SCORE_0.901' });
   assert.deepEqual([ended.complete, ended.explore], [true, undefined]);
   // Half of the dispatch budget used ends it too.
   const spent = await run({ maxDispatches: 4 });
   assert.equal((await spent.add('base', { kind: 'baseline', description: 'Create base.txt MODE_SCORE_0.80' })).complete, false);
-  assert.equal((await spent.add('flat', { kind: 'experiment', depends: ['base'], description: 'Create flat.txt MODE_EXP_NEG MODE_SCORE_0.80' })).complete, true);
+  assert.equal((await spent.add('flat', { kind: 'experiment', depends: ['base'], description: 'Create flat.txt MODE_EXP_NEG MODE_SCORE_0.801' })).complete, true);
   // Without an objective nothing changes: a finished plan is complete.
   const plain = fixture(t);
   const engine = await plain.open();
   await engine.writePlan({ goal: 'g', tasks: [taskOf('one')] });
   await engine.dispatch();
   assert.equal((await engine.collect({ waitSeconds: 30 })).complete, true);
+});
+
+test('an experiment that scores exactly the integration branch is refused as not measured, unless its evidence says why', async t => {
+  const { open, hc } = fixture(t, { budgets: { maxAttempts: 1 } });
+  const engine = await open();
+  const objective = { command: 'cat score.txt', metric: 'acc', direction: 'maximize', minImprovement: 0.01, protocol: 'p1' };
+  const add = async (id, extra) => {
+    const planned = await engine.status();
+    await engine.writePlan({ goal: 'g', objective, tasks: [...planned.tasks.map(({ id, title, verify, depends, kind }) => ({ id, title, verify, depends, kind, description: 'kept' })), taskOf(id, extra)] });
+    await engine.dispatch({ taskId: id });
+    return (await engine.collect({ waitSeconds: 30 })).settled[0];
+  };
+  await add('base', { kind: 'baseline', description: 'Create base.txt MODE_SCORE_0.80' });
+  const off = await add('off', { kind: 'experiment', depends: ['base'], description: 'Create off.txt MODE_EXP_NEG MODE_SCORE_0.80' });
+  assert.equal(off.outcome, 'failed');
+  assert.match(off.reason, /exactly the integration branch's score.*did not run the candidate.*same_score_reason/su);
+  assert.match(hc.started.at(-1).argv.at(-1), /Leave the candidate switched on by default/u);
+  const same = await add('same', { kind: 'experiment', depends: ['base'], description: 'Create same.txt MODE_EXP_SAME MODE_SCORE_0.80' });
+  assert.deepEqual([same.outcome, same.experiment, same.integrated], ['done', 'negative', false]);
 });
 
 test('an idle supervisor is sent back to work until the goal is complete, stopped, or stuck', () => {

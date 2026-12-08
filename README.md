@@ -37,6 +37,8 @@ Worker 執行期間 Supervisor 不會反覆呼叫模型輪詢:它結束這一輪
 
 有指標時,計畫裡的任務全部做完不等於結束:預算還沒用到 `budgets.exploreShare`(預設 0.5,派工次數或 Worker 時間任一達到即可),而且連續未合併的實驗還不到 `budgets.maxStaleExperiments`(預設 6)個時,`complete` 仍是 false,Supervisor 會被要求讀實驗證據、再提出一批新實驗。plan.md 開頭會顯示「尚未結束」和目前的數字。想早點收工就把這兩個值調小。
 
+實驗分支裡的候選必須預設開啟,引擎照分支原樣、不帶任何參數執行評分指令。實驗量到的分數若和 `psv/integration` 完全相同,多半是 Worker 把候選關掉了、引擎量到的其實是舊流程,所以這次嘗試判為失敗並重做;若候選開著確實得到相同分數,證據裡要寫 `same_score_reason` 說明原因。
+
 ### 時間上限是決策點
 
 Worker 到達時間上限時不會被直接砍掉。`collect` 會把它列在 `decisions`,附上 engine 驗證過的進度(分支上的 commit 數、是否已推送、距離上次 commit 多久)和 Worker 的畫面(未驗證),由 Supervisor 用 `decide` 決定:`extend` 延長(不超過起始上限的 `maxExtendFactor` 倍,預設 2,也不超過專案剩餘的時間預算)、`submit` 停下並驗收它已提交的內容、`stop` 停下並保留 commit 給下一次嘗試。`decisionMinutes`(預設 10 分鐘)內沒有決定,或到達硬上限,Worker 會被停下,已 commit 的內容仍會推送並驗收;這一步由 extension 執行,不需要模型回應。超時不再自動把下次的時間乘 1.5,也不再升 tier:要多給時間,由 Supervisor 在 `dispatch` 時用 `minutes` 指定。
