@@ -1,0 +1,242 @@
+[
+  {
+    "id": 1,
+    "name": "Pragmatic Coffee Mug",
+    "description": "A 350 ml stoneware mug.",
+    "price": 1250,
+    "category": "home",
+    "stock": 50
+  },
+  {
+    "id": 2,
+    "name": "Desk Lamp",
+    "description": "An adjustable LED desk lamp.",
+    "price": 3499,
+    "category": "home",
+    "stock": 2
+  },
+  {
+    "id": 3,
+    "name": "Mechanical Keyboard",
+    "description": "A tenkeyless keyboard with tactile switches.",
+    "price": 8900,
+    "category": "electronics",
+    "stock": 10
+  },
+  {
+    "id": 4,
+    "name": "Wireless Mouse",
+    "description": "A quiet two-button wireless mouse.",
+    "price": 2599,
+    "category": "electronics",
+    "stock": 0
+  },
+  {
+    "id": 5,
+    "name": "Clean Code",
+    "description": "A handbook of agile software craftsmanship.",
+    "price": 3999,
+    "category": "books",
+    "stock": 20
+  },
+  {
+    "id": 6,
+    "name": "The Mythical Man-Month",
+    "description": "Essays on software engineering.",
+    "price": 2850,
+    "category": "books",
+    "stock": 15
+  },
+  {
+    "id": 7,
+    "name": "Building Blocks Set",
+    "description": "Five hundred interlocking blocks.",
+    "price": 4500,
+    "category": "toys",
+    "stock": 12
+  },
+  {
+    "id": 8,
+    "name": "USB-C Hub",
+    "description": "Seven ports from one USB-C connector.",
+    "price": 3200,
+    "category": "electronics",
+    "stock": 25
+  },
+  {
+    "id": 9,
+    "name": "Throw Pillow",
+    "description": "A linen pillow, 45 by 45 cm.",
+    "price": 1999,
+    "category": "home",
+    "stock": 30
+  },
+  {
+    "id": 10,
+    "name": "Refactoring",
+    "description": "Improving the design of existing code.",
+    "price": 4250,
+    "category": "books",
+    "stock": 18
+  },
+  {
+    "id": 11,
+    "name": "Puzzle 1000 Pieces",
+    "description": "A thousand-piece landscape jigsaw.",
+    "price": 1899,
+    "category": "toys",
+    "stock": 9
+  },
+  {
+    "id": 12,
+    "name": "Noise-Cancelling Headphones",
+    "description": "Over-ear headphones with active noise cancelling.",
+    "price": 19900,
+    "category": "electronics",
+    "stock": 5
+  },
+  {
+    "id": 13,
+    "name": "Cast Iron Skillet",
+    "description": "A pre-seasoned 26 cm skillet.",
+    "price": 3650,
+    "category": "home",
+    "stock": 14
+  },
+  {
+    "id": 14,
+    "name": "Design Patterns",
+    "description": "Elements of reusable object-oriented software.",
+    "price": 4799,
+    "category": "books",
+    "stock": 11
+  },
+  {
+    "id": 15,
+    "name": "Remote Control Car",
+    "description": "A rechargeable off-road RC car.",
+    "price": 5999,
+    "category": "toys",
+    "stock": 7
+  },
+  {
+    "id": 16,
+    "name": "Portable Charger",
+    "description": "A 10000 mAh power bank.",
+    "price": 2999,
+    "category": "electronics",
+    "stock": 40
+  },
+  {
+    "id": 17,
+    "name": "Floor Lamp",
+    "description": "A tall arc floor lamp.",
+    "price": 8999,
+    "category": "home",
+    "stock": 4
+  },
+  {
+    "id": 18,
+    "name": "Domain-Driven Design",
+    "description": "Tackling complexity in the heart of software.",
+    "price": 5499,
+    "category": "books",
+    "stock": 6
+  },
+  {
+    "id": 19,
+    "name": "Wooden Train Set",
+    "description": "Forty pieces of track and two engines.",
+    "price": 3899,
+    "category": "toys",
+    "stock": 8
+  },
+  {
+    "id": 20,
+    "name": "Webcam HD",
+    "description": "A 1080p webcam with a privacy shutter.",
+    "price": 4999,
+    "category": "electronics",
+    "stock": 16
+  },
+  {
+    "id": 21,
+    "name": "Ceramic Vase",
+    "description": "A hand-glazed ceramic vase.",
+    "price": 2450,
+    "category": "home",
+    "stock": 10
+  },
+  {
+    "id": 22,
+    "name": "Working Effectively with Legacy Code",
+    "description": "Techniques for changing code without tests.",
+    "price": 4499,
+    "category": "books",
+    "stock": 9
+  },
+  {
+    "id": 23,
+    "name": "Plush Bear",
+    "description": "A soft 30 cm teddy bear.",
+    "price": 1599,
+    "category": "toys",
+    "stock": 25
+  },
+  {
+    "id": 24,
+    "name": "Smart Watch",
+    "description": "A fitness and notification watch.",
+    "price": 14999,
+    "category": "electronics",
+    "stock": 3
+  },
+  {
+    "id": 25,
+    "name": "Lava Lamp",
+    "description": "A retro lamp with flowing wax.",
+    "price": 2799,
+    "category": "toys",
+    "stock": 6
+  },
+  {
+    "id": 26,
+    "name": "Bath Towel Set",
+    "description": "Two bath towels and two hand towels.",
+    "price": 3299,
+    "category": "home",
+    "stock": 20
+  },
+  {
+    "id": 27,
+    "name": "Test Driven Development",
+    "description": "By example.",
+    "price": 3799,
+    "category": "books",
+    "stock": 13
+  },
+  {
+    "id": 28,
+    "name": "Bluetooth Speaker",
+    "description": "A waterproof portable speaker.",
+    "price": 6499,
+    "category": "electronics",
+    "stock": 9
+  },
+  {
+    "id": 29,
+    "name": "Kite",
+    "description": "A single-line delta kite.",
+    "price": 1299,
+    "category": "toys",
+    "stock": 15
+  },
+  {
+    "id": 30,
+    "name": "Scented Candle",
+    "description": "A soy candle with forty hours of burn time.",
+    "price": 999,
+    "category": "home",
+    "stock": 60
+  }
+]
