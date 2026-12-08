@@ -40,6 +40,8 @@ else
     # shellcheck disable=SC2046
     git -C "$run" diff --numstat "$base" "$ref" -- . $(for f in $fixtures; do printf " :(exclude)%s" "$f"; done) > "$out/change-numstat.txt"
     git -C "$run" ls-tree -r --name-only "$base" > "$out/base-files.txt"
+    # The code as the change request found it, to measure its structure too (the difference is what the change did).
+    mkdir -p "$out/base" && git -C "$run" archive "$base" | tar -x -C "$out/base"
   fi
 fi
 
@@ -137,24 +139,27 @@ if os.path.exists(numstat):
     summary["change"]["testsAppendedToExisting"] = sorted(f"{r[2]} +{r[0]}" for r in existing if is_test(r[2]) and r[0] > 20)
 # Structure, for comparing runs by numbers: helpers that several test files each define for themselves (copy-pasted
 # rather than shared), and the largest source file (a feature bolted into an existing file makes it grow).
-import re
-copies, sizes = {}, []
-for dirpath, dirs, files in os.walk(work):
-    dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "acceptance", "data", "dist", "build")]
-    for f in files:
-        path = os.path.join(dirpath, f); rel = os.path.relpath(path, work)
-        if not re.search(r"\.(m?js|cjs|ts|tsx|jsx|py|html|css)$", f): continue
-        text = open(path, encoding="utf-8", errors="replace").read()
-        if is_test(rel):
-            for name in set(re.findall(r"^(?:export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|^class\s+([A-Za-z_$][\w$]*)", text, re.M)):
-                copies.setdefault(next(n for n in name if n), []).append(rel)
-        else:
-            sizes.append((text.count("\n"), rel))
-dup = {n: sorted(fs) for n, fs in copies.items() if len(fs) > 1}
-sizes.sort(reverse=True)
-summary["structure"] = {"testHelpersDefinedInSeveralFiles": len(dup), "maxCopiesOfOneHelper": max((len(v) for v in dup.values()), default=0),
-                        "duplicatedHelpers": {n: v for n, v in sorted(dup.items(), key=lambda kv: -len(kv[1]))[:12]},
-                        "largestSourceFiles": [f"{p} {n}" for n, p in sizes[:3]]}
+def structure(root):
+    copies, sizes = {}, []
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "acceptance", "data", "dist", "build")]
+        for f in files:
+            path = os.path.join(dirpath, f); rel = os.path.relpath(path, root)
+            if not re.search(r"\.(m?js|cjs|ts|tsx|jsx|py|html|css)$", f): continue
+            text = open(path, encoding="utf-8", errors="replace").read()
+            if is_test(rel):
+                for name in set(re.findall(r"^(?:export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|^class\s+([A-Za-z_$][\w$]*)", text, re.M)):
+                    copies.setdefault(next(n for n in name if n), []).append(rel)
+            else:
+                sizes.append((text.count("\n"), rel))
+    dup = {n: sorted(fs) for n, fs in copies.items() if len(fs) > 1}
+    sizes.sort(reverse=True)
+    return {"testHelpersDefinedInSeveralFiles": len(dup), "maxCopiesOfOneHelper": max((len(v) for v in dup.values()), default=0),
+            "duplicatedHelpers": {n: v for n, v in sorted(dup.items(), key=lambda kv: -len(kv[1]))[:12]},
+            "largestSourceFiles": [f"{p} {n}" for n, p in sizes[:3]]}
+summary["structure"] = structure(work)
+if os.path.isdir(os.path.join(out, "base")):
+    summary["structure"]["atBase"] = {k: v for k, v in structure(os.path.join(out, "base")).items() if k != "duplicatedHelpers"}
 json.dump(summary, open(os.path.join(out, "summary.json"), "w"), indent=2, ensure_ascii=False)
 print("handover:", "  ".join(f"{'ok' if c['ok'] else 'NO'} {k}" for k, c in checks.items()))
 if "change" in summary:
@@ -163,6 +168,7 @@ if "change" in summary:
     if c["testsAppendedToExisting"]: print("  tests appended to existing test files:", ", ".join(c["testsAppendedToExisting"]))
 st = summary["structure"]
 print(f"structure: {st['testHelpersDefinedInSeveralFiles']} test helpers defined in several files (max {st['maxCopiesOfOneHelper']} copies); largest source files: {', '.join(st['largestSourceFiles'])}")
+if "atBase" in st: print(f"  before the change: {st['atBase']['testHelpersDefinedInSeveralFiles']} (max {st['atBase']['maxCopiesOfOneHelper']} copies); largest: {', '.join(st['atBase']['largestSourceFiles'])}")
 for r in summary.get("requirements", []):
     print(f"{r['status'].upper():8} {r['id']:5} {r['title']}  ({r['passed']}/{r['passed'] + r['failed']})")
     for f in r["failures"]:
