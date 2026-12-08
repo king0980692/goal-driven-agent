@@ -22,6 +22,8 @@ branch=$(git rev-parse --abbrev-ref HEAD)
 case "$prompt" in *MODE_SILENT*) exit 0 ;; esac
 case "$prompt" in *MODE_SLOW*) sleep 3 ;; esac
 case "$prompt" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_PARTIAL*) echo part > part.txt ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
+case "$prompt" in *MODE_EXP_NEG*) mkdir -p experiments; printf '{"hypothesis":"h","outcome":"negative","baseline_metrics":{"acc":0.8},"metrics":{"acc":0.7},"reproduction_command":"sh run.sh","conclusion":"worse than the baseline"}' > "experiments/$id.json" ;; esac
+case "$prompt" in *MODE_EXP_BROKEN*) mkdir -p experiments; printf '{"outcome":"great"}' > "experiments/$id.json" ;; esac
 git add -A
 git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
 case "$prompt" in *MODE_UNPUSHED*) exit 0 ;; esac
@@ -217,6 +219,51 @@ test('until the baseline is accepted, only it and the tasks it depends on are di
   const again = await (await open()).writePlan({ tasks: [taskOf('prep'), taskOf('base', { kind: 'baseline', depends: ['prep'] }), taskOf('more', { depends: ['base'] })] });
   assert.equal(statusOf(again, 'base'), 'done');
   assert.deepEqual(again.tasks.filter(row => row.ready).map(row => row.id), ['more']);
+});
+
+test('a negative experiment is done, its evidence is on the trunk, its code is not, and only tasks needing its code wait', async t => {
+  const { open, repo } = fixture(t);
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [
+    taskOf('exp', { kind: 'experiment', description: 'Create exp.txt MODE_EXP_NEG' }),
+    taskOf('compare', { depends: ['exp'], verify: 'test -f experiments/exp.json && test ! -f exp.txt && test -f compare.txt' }),
+    taskOf('uses', { dependsMerged: ['exp'] })] });
+  await engine.dispatch();
+  const collected = await engine.collect({ waitSeconds: 30 });
+  assert.deepEqual([collected.settled[0].outcome, collected.settled[0].experiment, collected.settled[0].integrated], ['done', 'negative', false]);
+  assert.equal(statusOf(collected, 'exp'), 'done');
+  const evidence = JSON.parse(git(repo, 'show', `${INTEGRATION}:experiments/exp.json`));
+  assert.equal(evidence.outcome, 'negative');
+  assert.equal(evidence.engine.integrated, false);
+  assert.equal(evidence.engine.candidate_commit, git(repo, 'rev-parse', 'psv/candidates/exp'));
+  assert.equal(git(repo, 'show', 'psv/candidates/exp:exp.txt'), 'done', 'the code is kept on its own branch');
+  assert.throws(() => git(repo, 'show', `${INTEGRATION}:exp.txt`), 'the code is not on the trunk');
+  assert.deepEqual(collected.tasks.filter(row => row.ready).map(row => row.id), ['compare']);
+  assert.match(collected.tasks.find(row => row.id === 'uses').blocked, /finished without being merged/u);
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /- 結果: negative（程式未合併）/u);
+
+  // After a restart the outcome is still known, and the task that needs only the evidence completes.
+  const restarted = await open();
+  assert.equal((await restarted.status()).tasks.find(row => row.id === 'exp').experiment, 'negative');
+  await restarted.dispatch();
+  assert.equal(statusOf(await restarted.collect({ waitSeconds: 30 }), 'compare'), 'done');
+});
+
+test('an experiment without valid evidence is a failed attempt, not a result', async t => {
+  const { open, repo } = fixture(t);
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('none', { kind: 'experiment' }), taskOf('bad', { kind: 'experiment', description: 'Create bad.txt MODE_EXP_BROKEN' })] });
+  await engine.dispatch();
+  let settled = [];
+  while (settled.length < 2) settled = [...settled, ...(await engine.collect({ waitSeconds: 30 })).settled];
+  const reason = id => settled.find(row => row.taskId === id);
+  assert.equal(reason('none').outcome, 'failed');
+  assert.match(reason('none').reason, /experiments\/none\.json is missing/u);
+  assert.match(reason('bad').reason, /"outcome" as one of positive, negative, inconclusive/u);
+  assert.throws(() => git(repo, 'show', `${INTEGRATION}:experiments/bad.json`));
+  await engine.dispatch();
+  await engine.collect({ waitSeconds: 30 });
+  await engine.collect({ waitSeconds: 30 });
 });
 
 test('work in flight survives a supervisor restart', async t => {

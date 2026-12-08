@@ -6,9 +6,11 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { hash, requireThat } from './contract.mjs';
 import { EXEC_MAX_SECONDS, LOCAL } from './hc.mjs';
 import { discoverMachines, KNOWN_AGENTS } from './machines.mjs';
-import { DEFAULT_TIER, parsePlan, renderPlan, TIERS, validateTasks } from './plan.mjs';
+import { DEFAULT_TIER, evidencePath, OUTCOMES, parsePlan, renderPlan, TIERS, validateTasks } from './plan.mjs';
 
 export const INTEGRATION = 'psv/integration';
+// Where the code of an experiment that was not merged is kept, as psv/candidates/<task id>.
+export const CANDIDATES = 'psv/candidates';
 export const DEFAULT_BUDGETS = Object.freeze({
   maxAttempts: 3,        // per task between replans: one try plus two retries
   maxReplans: 3,         // consecutive plan rewrites after a failed task, without any task completing
@@ -361,7 +363,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   const openBaseline = () => state.tasks.find(row => row.kind === 'baseline' && row.status !== 'done');
   const prerequisitesOf = id => {
     const seen = new Set();
-    const visit = at => { for (const dep of task(at)?.depends ?? []) if (!seen.has(dep)) { seen.add(dep); visit(dep); } };
+    const visit = at => { for (const dep of [...(task(at)?.depends ?? []), ...(task(at)?.dependsMerged ?? [])]) if (!seen.has(dep)) { seen.add(dep); visit(dep); } };
     visit(id);
     return seen;
   };
@@ -369,7 +371,14 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     const baseline = openBaseline();
     return Boolean(baseline) && baseline.id !== row.id && !prerequisitesOf(baseline.id).has(row.id);
   };
-  const ready = row => row.status === 'pending' && row.depends.every(id => task(id)?.status === 'done') && !heldForBaseline(row);
+  // `depends` asks for a finished task (for an experiment: its evidence); `dependsMerged` asks for its code on the
+  // integration branch as well.
+  const merged = id => task(id)?.status === 'done' && task(id).integrated !== false;
+  const ready = row => row.status === 'pending' && row.depends.every(id => task(id)?.status === 'done')
+    && (row.dependsMerged ?? []).every(merged) && !heldForBaseline(row);
+  const waitsFor = row => [...row.depends.filter(id => task(id)?.status !== 'done'),
+    ...(row.dependsMerged ?? []).filter(id => !merged(id)).map(id => task(id)?.status === 'done' ? `the code of ${id}, which finished without being merged` : id),
+    ...(heldForBaseline(row) ? [`the baseline ${openBaseline().id}`] : [])];
 
   function chooseMachine(row, machines, wanted, wantedAgent) {
     const load = name => running().filter(attempt => attempt.machine === name).length;
@@ -427,6 +436,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       ] : [`- Do not commit any file over ${maxFileMb} MB; leave large outputs out of git with .gitignore.`]),
       `- The supervisor will merge your branch and, on this machine, run this acceptance command: ${row.verify}`,
       '- Run that command yourself before finishing.',
+      ...(row.kind === 'experiment' ? [
+        `- This task is an experiment: it is finished when you ran it as described and committed its evidence, whatever the result. Write ${evidencePath(row.id)} as one JSON object with: "hypothesis" (what was tried and expected), "evaluation_protocol" (data, split, seed, metric), "baseline_metrics" and "metrics" (objects of numbers you measured, on the same protocol), "outcome" ("positive", "negative" or "inconclusive"), "artifacts" (paths of large outputs${sharedPath ? ` under $PSV_SHARED/${row.id}/` : ''}), "reproduction_command" (one command that repeats the run) and "conclusion" (what was learned and what you would try next).`,
+        '- A result worse than the baseline is a valid negative result: report it as measured and stop. Do not keep tuning to turn it positive, and do not change the evaluation to make it look better. The supervisor measures the result itself; your code is merged only if it earns it, and is otherwise kept on a branch with your evidence.',
+      ] : []),
+      ...(state.tasks.some(other => other.outcome) ? [`- Evidence of finished experiments is in experiments/<task id>.json. Code of an experiment that was not merged is on the branch ${CANDIDATES}/<task id>: git fetch -q origin ${CANDIDATES}/<task id> && git merge FETCH_HEAD (or read it with git show).`] : []),
       '- Run long commands such as training in the foreground and wait until they finish, however long they take. Never leave work running in the background or end your turn to wait for a notification: when you stop, your task is over, and whatever is not committed and pushed is lost.',
       ...(limitMinutes ? [`- You have ${limitMinutes} minutes, counted from now; then you are stopped. Plan for that: commit and push a first complete result that passes the acceptance command well inside the first half of the time, and only then improve it. Do not spend the time on broad searches (hyperparameter grids, many variants) the task does not ask for, and keep every long command well inside the time left. When less than a fifth of the time is left, stop improving: make sure the best result is committed and pushed.`] : []),
       `- Commit and push with the push command below after every finished step (the first working result, each model, candidate or module), not only at the end. If you run out of time, what is pushed is handed to the next attempt.`,
@@ -462,6 +476,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }
     if (fetchFrom && fetchFrom !== origin) {
       await gitOk(['push', '-q', fetchFrom, `refs/heads/${INTEGRATION}:refs/heads/${INTEGRATION}`], `copy the integration branch to ${machine.name}`);
+      // Unmerged experiment code travels the same way, for a task that takes it up.
+      if (state.tasks.some(other => other.integrated === false)) await git(['push', '-q', '-f', fetchFrom, `refs/heads/${CANDIDATES}/*:refs/heads/${CANDIDATES}/*`]);
     }
     const carried = await carryOver(row, fetchFrom);
     const setup = [
@@ -666,15 +682,56 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       }
       const sent = await sendShared(row, attempt);
       if (!sent.ok) return sent;
+      let accepted = merged;
+      let experiment;
+      if (row.kind === 'experiment') {
+        experiment = await recordExperiment(row, attempt, { scratch, base, merged, ref });
+        if (!experiment.ok) return experiment;
+        accepted = experiment.commit;
+      }
       if (origin) {
-        const push = await git(['push', '-q', 'origin', `${merged}:refs/heads/${INTEGRATION}`]);
+        const push = await git(['push', '-q', 'origin', `${accepted}:refs/heads/${INTEGRATION}`]);
         requireThat(push.code === 0, 'GIT_FAILED', `Could not publish the integration branch: ${tail(push.stderr, 400)}`);
       }
-      await gitOk(['update-ref', `refs/heads/${INTEGRATION}`, merged, base], 'advance integration branch');
-      return { ok: true, commit: merged };
+      await gitOk(['update-ref', `refs/heads/${INTEGRATION}`, accepted, base], 'advance integration branch');
+      return { ok: true, commit: accepted, ...(experiment ? { outcome: experiment.outcome, integrated: experiment.integrated, candidate: experiment.candidate } : {}) };
     } finally {
       await git(['worktree', 'remove', '--force', scratch]);
     }
+  }
+
+  // An experiment that passed its acceptance command is done whatever it found. Its evidence, with what the engine
+  // itself established added under "engine", always goes onto the integration branch, so every later task can read it
+  // and it survives a restart. Its code goes there only when the result earns it; otherwise the code stays on
+  // psv/candidates/<id> and the integration branch gets the evidence file alone.
+  async function recordExperiment(row, attempt, { scratch, base, merged, ref }) {
+    const path = evidencePath(row.id);
+    const invalid = detail => ({ ok: false, reason: `the experiment's evidence ${path} ${detail}` });
+    let evidence;
+    try { evidence = JSON.parse(await readFile(join(scratch, path), 'utf8')); }
+    catch (error) { return invalid(error.code === 'ENOENT' ? 'is missing' : `is not JSON: ${error.message}`); }
+    if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return invalid('must be a JSON object');
+    if (!OUTCOMES.includes(evidence.outcome)) return invalid(`must give "outcome" as one of ${OUTCOMES.join(', ')}`);
+    for (const key of ['hypothesis', 'reproduction_command', 'conclusion']) {
+      if (typeof evidence[key] !== 'string' || !evidence[key].trim()) return invalid(`must give "${key}" as text`);
+    }
+    if (!evidence.metrics || typeof evidence.metrics !== 'object' || Array.isArray(evidence.metrics)) return invalid('must give "metrics" as an object of measured numbers');
+    const candidate = await gitOk(['rev-parse', ref], 'read the experiment branch');
+    const integrated = false;
+    const inScratch = (...args) => command('git', ['-C', scratch, ...identity, ...args]);
+    if (!integrated) await inScratch('reset', '-q', '--hard', base);
+    const record = { ...evidence, engine: { task_id: row.id, attempt_id: `${row.id}-a${attempt.number}`, base_commit: base, candidate_commit: candidate,
+      candidate_branch: `${CANDIDATES}/${row.id}`, integrated, machine: attempt.machine, recorded_at: new Date(now()).toISOString() } };
+    await mkdir(dirname(join(scratch, path)), { recursive: true });
+    await writeFile(join(scratch, path), JSON.stringify(record, null, 2) + '\n');
+    await inScratch('add', '-f', '--', path);
+    const committed = await inScratch('commit', '-q', '-m', `Record experiment ${row.id}: ${evidence.outcome}${integrated ? '' : ', code not merged'}`);
+    if (committed.code !== 0) return { ok: false, reason: `could not record the experiment's evidence: ${tail(committed.stderr || committed.stdout, 300)}` };
+    const commit = (await inScratch('rev-parse', 'HEAD')).stdout.trim();
+    // The code stays reachable by a name of its own, whatever happens to the attempt's branch.
+    await gitOk(['update-ref', `refs/heads/${CANDIDATES}/${row.id}`, candidate], 'keep the experiment branch');
+    if (origin) await git(['push', '-q', '-f', 'origin', `${candidate}:refs/heads/${CANDIDATES}/${row.id}`]);
+    return { ok: true, commit, outcome: evidence.outcome, integrated, candidate };
   }
 
   async function settle(attempt, early) {
@@ -699,6 +756,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       attempt.commit = result.commit;
       row.status = 'done';
       if (row.kind === 'baseline') state.baseline = { taskId: row.id, commit: result.commit, at: now() };
+      if (result.outcome) {
+        row.outcome = result.outcome;
+        row.integrated = result.integrated;
+        attempt.candidate = result.candidate;
+      }
       state.counters.replans = 0;
     } else {
       attempt.reason = result.reason;
@@ -708,10 +770,12 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       row.status = row.attemptsUsed >= budgets.maxAttempts ? 'failed' : 'pending';
       row.note = `attempt ${attempt.number} on ${attempt.machine} failed: ${result.reason.split('\n')[0].slice(0, 200)}`;
     }
-    await journal({ type: 'settled', taskId: row.id, number: attempt.number, outcome: attempt.outcome, reason: attempt.reason });
+    await journal({ type: 'settled', taskId: row.id, number: attempt.number, outcome: attempt.outcome, reason: attempt.reason,
+      ...(result.outcome ? { experiment: result.outcome, integrated: result.integrated, candidate: result.candidate } : {}) });
     await save();
     return { taskId: row.id, attempt: attempt.number, machine: attempt.machine, agent: attempt.agent, outcome: attempt.outcome,
-      ...(result.ok ? {} : { reason: result.reason, taskStatus: row.status }) };
+      ...(result.ok ? (result.outcome ? { experiment: result.outcome, integrated: result.integrated, evidence: evidencePath(row.id),
+        ...(result.integrated ? {} : { codeBranch: `${CANDIDATES}/${row.id}` }) } : {}) : { reason: result.reason, taskStatus: row.status }) };
   }
 
   function summary() {
@@ -728,7 +792,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         : `not accepted yet: until ${openBaseline()?.id} is done, only it and the tasks it depends on are dispatched` } : {}),
       integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
       tasks: state.tasks.map(row => ({ id: row.id, title: row.title, status: row.status, depends: row.depends, needs: row.needs,
-        ...(row.kind ? { kind: row.kind } : {}), ...(row.agent ? { agent: row.agent } : {}), ...(row.tier ? { tier: row.tier } : {}),
+        ...(row.kind ? { kind: row.kind } : {}), ...(row.dependsMerged?.length ? { dependsMerged: row.dependsMerged } : {}),
+        ...(row.outcome ? { experiment: row.outcome, integrated: row.integrated !== false, evidence: evidencePath(row.id) } : {}),
+        ...(row.status === 'pending' && (row.dependsMerged ?? []).some(id => task(id)?.status === 'done' && !merged(id))
+          ? { blocked: `waits for ${waitsFor(row).join(', ')}. Change the plan: drop this task, or add a task that takes that code up.` } : {}),
+        ...(row.agent ? { agent: row.agent } : {}), ...(row.tier ? { tier: row.tier } : {}),
         ...(['pending', 'failed'].includes(row.status) && tierOf(row) !== (row.tier ?? DEFAULT_TIER) ? { nextTier: tierOf(row) } : {}),
         verify: row.verify, attemptsUsed: row.attemptsUsed ?? 0,
         ...(ready(row) ? { ready: true } : {}), ...(row.note ? { note: row.note } : {}) })),
@@ -772,7 +840,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const rows = taskId === undefined ? state.tasks.filter(ready) : [task(taskId)];
       requireThat(taskId === undefined || rows[0], 'UNKNOWN_TASK', `No task ${taskId}`);
       if (taskId !== undefined) requireThat(ready(rows[0]), 'NOT_READY',
-        `${taskId} is ${rows[0].status}${rows[0].status === 'pending' ? ' and waits for ' + ([...rows[0].depends.filter(id => task(id)?.status !== 'done'), ...(heldForBaseline(rows[0]) ? [`the baseline ${openBaseline().id}`] : [])].join(', ')) : ''}`);
+        `${taskId} is ${rows[0].status}${rows[0].status === 'pending' ? ' and waits for ' + waitsFor(rows[0]).join(', ') : ''}`);
       const machines = await findMachines({ hc, now });
       await ensureIntegration();
       const dispatched = [];

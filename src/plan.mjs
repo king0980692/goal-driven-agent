@@ -7,7 +7,12 @@ export const TIERS = ['lightest', 'light', 'medium', 'tough'];
 export const DEFAULT_TIER = 'medium';
 // What a task is for, when it is more than ordinary work. baseline: the first complete, end-to-end version of the
 // deliverable; until it is accepted, only the tasks it depends on may run.
-export const KINDS = ['baseline'];
+// experiment: a trial whose result is not known in advance. It is done when it ran as described and committed its
+// evidence (experiments/<id>.json), whatever the result; its code reaches the integration branch only when the result
+// earns it.
+export const KINDS = ['baseline', 'experiment'];
+export const OUTCOMES = ['positive', 'negative', 'inconclusive'];
+export const evidencePath = id => `experiments/${id}.json`;
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
 const list = value => String(value ?? '').split(',').map(item => item.trim()).filter(Boolean);
 const oneLine = (value, label, limit) => {
@@ -34,6 +39,9 @@ export function normalizeTask(task) {
     title: oneLine(task.title, `Title of ${task.id}`, 160),
     description,
     depends: strings(task.depends, 'depends'),
+    // Tasks whose code must be on the integration branch, not merely finished: an experiment that ended without being
+    // merged does not satisfy these.
+    ...(strings(task.dependsMerged, 'dependsMerged').length ? { dependsMerged: strings(task.dependsMerged, 'dependsMerged') } : {}),
     needs: strings(task.needs, 'needs').map(item => item.toLowerCase()),
     ...(task.agent ? { agent: oneLine(task.agent, `Agent of ${task.id}`, 64) } : {}),
     ...(task.kind ? { kind: (() => {
@@ -58,7 +66,7 @@ export function validateTasks(tasks) {
   requireThat(byId.size === normalized.length, 'INVALID_PLAN', 'Task IDs must be unique');
   requireThat(normalized.filter(task => task.kind === 'baseline').length <= 1, 'INVALID_PLAN', 'A plan has at most one baseline task');
   for (const task of normalized) {
-    for (const dependency of task.depends) {
+    for (const dependency of [...task.depends, ...(task.dependsMerged ?? [])]) {
       requireThat(byId.has(dependency) && dependency !== task.id, 'INVALID_PLAN',
         `${task.id} depends on unknown task ${dependency}`);
     }
@@ -69,7 +77,7 @@ export function validateTasks(tasks) {
     if (settled.has(id)) return;
     requireThat(!visiting.has(id), 'INVALID_PLAN', `Dependency cycle through ${id}`);
     visiting.add(id);
-    byId.get(id).depends.forEach(visit);
+    [...byId.get(id).depends, ...(byId.get(id).dependsMerged ?? [])].forEach(visit);
     visiting.delete(id);
     settled.add(id);
   };
@@ -80,7 +88,7 @@ export function validateTasks(tasks) {
 // plan.md is written in Chinese for the people who read and edit it. The parser also reads the English names that earlier
 // versions wrote, so an older plan.md, or one written by hand in English, is still understood.
 const STATUS_NAMES = { pending: '待辦', running: '執行中', done: '完成', failed: '失敗' };
-const FIELD_NAMES = { status: '狀態', kind: '類型', depends: '依賴', needs: '需要', agent: 'agent', tier: '難度', verify: '驗收', note: '備註' };
+const FIELD_NAMES = { status: '狀態', kind: '類型', result: '結果', depends: '依賴', dependsMerged: '需合併', needs: '需要', agent: 'agent', tier: '難度', verify: '驗收', note: '備註' };
 const FIELD_KEYS = Object.fromEntries(Object.entries(FIELD_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 const STATUS_KEYS = Object.fromEntries(Object.entries(STATUS_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 const SECTIONS = { goal: '(?:Goal|目標)', spec: '(?:Spec|規格)', tasks: '(?:Tasks|任務)' };
@@ -91,7 +99,7 @@ export function stagesOf(tasks) {
   const byId = new Map(tasks.map(task => [task.id, task]));
   const depth = new Map();
   const depthOf = id => {
-    if (!depth.has(id)) depth.set(id, 1 + Math.max(0, ...(byId.get(id)?.depends ?? []).filter(dep => byId.has(dep)).map(depthOf)));
+    if (!depth.has(id)) depth.set(id, 1 + Math.max(0, ...[...(byId.get(id)?.depends ?? []), ...(byId.get(id)?.dependsMerged ?? [])].filter(dep => byId.has(dep)).map(depthOf)));
     return depth.get(id);
   };
   const stages = [];
@@ -118,7 +126,10 @@ export function renderPlan({ goal, spec, tasks }) {
   for (const task of tasks) {
     lines.push(`### ${task.id} — ${task.title}`, '', field('status', STATUS_NAMES[task.status ?? 'pending']));
     if (task.kind) lines.push(field('kind', task.kind));
+    // Written by the engine and ignored when read back: how an experiment came out and whether its code was merged.
+    if (task.outcome) lines.push(field('result', `${task.outcome}${task.integrated === false ? '（程式未合併）' : '（已合併）'}`));
     if (task.depends.length) lines.push(field('depends', task.depends.join(', ')));
+    if (task.dependsMerged?.length) lines.push(field('dependsMerged', task.dependsMerged.join(', ')));
     if (task.needs.length) lines.push(field('needs', task.needs.join(', ')));
     if (task.agent) lines.push(field('agent', task.agent));
     if (task.tier) lines.push(field('tier', task.tier));
@@ -154,6 +165,7 @@ export function parsePlan(text) {
     tasks.push({
       id: header[1], title: header[2].trim(), description,
       depends: list(fields.depends), needs: list(fields.needs),
+      ...(list(fields.dependsMerged).length ? { dependsMerged: list(fields.dependsMerged) } : {}),
       ...(fields.kind ? { kind: fields.kind } : {}),
       ...(fields.agent ? { agent: fields.agent } : {}),
       ...(fields.tier ? { tier: fields.tier } : {}),
