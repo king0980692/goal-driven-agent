@@ -5,6 +5,9 @@ export const STATUSES = ['pending', 'running', 'done', 'failed'];
 // moves the task up one. A task without a tier is DEFAULT_TIER.
 export const TIERS = ['lightest', 'light', 'medium', 'tough'];
 export const DEFAULT_TIER = 'medium';
+// What a task is for, when it is more than ordinary work. baseline: the first complete, end-to-end version of the
+// deliverable; until it is accepted, only the tasks it depends on may run.
+export const KINDS = ['baseline'];
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/u;
 const list = value => String(value ?? '').split(',').map(item => item.trim()).filter(Boolean);
 const oneLine = (value, label, limit) => {
@@ -33,6 +36,11 @@ export function normalizeTask(task) {
     depends: strings(task.depends, 'depends'),
     needs: strings(task.needs, 'needs').map(item => item.toLowerCase()),
     ...(task.agent ? { agent: oneLine(task.agent, `Agent of ${task.id}`, 64) } : {}),
+    ...(task.kind ? { kind: (() => {
+      const kind = String(task.kind).trim().toLowerCase();
+      requireThat(KINDS.includes(kind), 'INVALID_PLAN', `Kind of ${task.id} must be one of ${KINDS.join(', ')}, or left out`);
+      return kind;
+    })() } : {}),
     ...(task.tier ? { tier: (() => {
       const tier = String(task.tier).trim().toLowerCase();
       requireThat(TIERS.includes(tier), 'INVALID_PLAN', `Tier of ${task.id} must be one of ${TIERS.join(', ')}`);
@@ -48,6 +56,7 @@ export function validateTasks(tasks) {
   const normalized = tasks.map(normalizeTask);
   const byId = new Map(normalized.map(task => [task.id, task]));
   requireThat(byId.size === normalized.length, 'INVALID_PLAN', 'Task IDs must be unique');
+  requireThat(normalized.filter(task => task.kind === 'baseline').length <= 1, 'INVALID_PLAN', 'A plan has at most one baseline task');
   for (const task of normalized) {
     for (const dependency of task.depends) {
       requireThat(byId.has(dependency) && dependency !== task.id, 'INVALID_PLAN',
@@ -71,7 +80,7 @@ export function validateTasks(tasks) {
 // plan.md is written in Chinese for the people who read and edit it. The parser also reads the English names that earlier
 // versions wrote, so an older plan.md, or one written by hand in English, is still understood.
 const STATUS_NAMES = { pending: '待辦', running: '執行中', done: '完成', failed: '失敗' };
-const FIELD_NAMES = { status: '狀態', depends: '依賴', needs: '需要', agent: 'agent', tier: '難度', verify: '驗收', note: '備註' };
+const FIELD_NAMES = { status: '狀態', kind: '類型', depends: '依賴', needs: '需要', agent: 'agent', tier: '難度', verify: '驗收', note: '備註' };
 const FIELD_KEYS = Object.fromEntries(Object.entries(FIELD_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 const STATUS_KEYS = Object.fromEntries(Object.entries(STATUS_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 const SECTIONS = { goal: '(?:Goal|目標)', spec: '(?:Spec|規格)', tasks: '(?:Tasks|任務)' };
@@ -108,6 +117,7 @@ export function renderPlan({ goal, spec, tasks }) {
   const lines = ['# 計畫', '', ...stageLines(tasks), '', '## 目標', '', goal.trim(), '', ...(spec?.trim() ? ['## 規格', '', spec.trim(), ''] : []), '## 任務', ''];
   for (const task of tasks) {
     lines.push(`### ${task.id} — ${task.title}`, '', field('status', STATUS_NAMES[task.status ?? 'pending']));
+    if (task.kind) lines.push(field('kind', task.kind));
     if (task.depends.length) lines.push(field('depends', task.depends.join(', ')));
     if (task.needs.length) lines.push(field('needs', task.needs.join(', ')));
     if (task.agent) lines.push(field('agent', task.agent));
@@ -144,6 +154,7 @@ export function parsePlan(text) {
     tasks.push({
       id: header[1], title: header[2].trim(), description,
       depends: list(fields.depends), needs: list(fields.needs),
+      ...(fields.kind ? { kind: fields.kind } : {}),
       ...(fields.agent ? { agent: fields.agent } : {}),
       ...(fields.tier ? { tier: fields.tier } : {}),
       verify: (fields.verify ?? '').replace(/^`([\s\S]*)`$/u, '$1'),

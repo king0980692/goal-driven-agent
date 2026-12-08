@@ -195,6 +195,30 @@ test('a hand edit made while collect waits on a worker is taken in, not overwrit
   assert.deepEqual((await engine.status()).tasks.map(row => [row.id, row.status]), [['T1', 'done'], ['T2', 'pending']]);
 });
 
+test('until the baseline is accepted, only it and the tasks it depends on are dispatched', async t => {
+  const { open } = fixture(t);
+  const engine = await open();
+  assert.throws(() => validateTasks([taskOf('A', { kind: 'baseline' }), taskOf('B', { kind: 'baseline' })]), /at most one baseline/u);
+  const planned = await engine.writePlan({ goal: 'g', tasks: [
+    taskOf('prep'), taskOf('base', { kind: 'baseline', depends: ['prep'] }), taskOf('free'), taskOf('tune', { depends: ['base'] })] });
+  assert.match(planned.baseline, /not accepted yet/u);
+  assert.deepEqual(planned.tasks.filter(row => row.ready).map(row => row.id), ['prep'], 'a task that depends on nothing still waits for the baseline');
+  assert.match(readFileSync(join(engine.repo, 'plan.md'), 'utf8'), /- 類型: baseline/u);
+  assert.deepEqual((await engine.dispatch()).dispatched.map(row => row.taskId), ['prep']);
+  await engine.collect({ waitSeconds: 30 });
+  await assert.rejects(engine.dispatch({ taskId: 'free' }), /waits for the baseline base/u);
+  assert.deepEqual((await engine.dispatch()).dispatched.map(row => row.taskId), ['base']);
+  const accepted = await engine.collect({ waitSeconds: 30 });
+  assert.equal(accepted.baseline.taskId, 'base');
+  assert.equal(accepted.baseline.commit, git(engine.repo, 'rev-parse', INTEGRATION));
+  assert.deepEqual((await engine.dispatch()).dispatched.map(row => row.taskId).sort(), ['free', 'tune']);
+  await engine.collect({ waitSeconds: 30 });
+  // A later plan that names the accepted baseline again does not build it again.
+  const again = await (await open()).writePlan({ tasks: [taskOf('prep'), taskOf('base', { kind: 'baseline', depends: ['prep'] }), taskOf('more', { depends: ['base'] })] });
+  assert.equal(statusOf(again, 'base'), 'done');
+  assert.deepEqual(again.tasks.filter(row => row.ready).map(row => row.id), ['more']);
+});
+
 test('work in flight survives a supervisor restart', async t => {
   const { repo, open } = fixture(t);
   await (await open()).writePlan({ goal: 'g', tasks: [taskOf('T1')] });

@@ -356,7 +356,20 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return { worker: `"$HOME"/${shq(copy)}`, supervisor: `ssh://${machine.target}/~/${copy}`, create: true };
   }
 
-  const ready = row => row.status === 'pending' && row.depends.every(id => task(id)?.status === 'done');
+  // Baseline first: while the plan's baseline task (the first complete, end-to-end version of the deliverable) is not
+  // accepted, only it and the tasks it depends on may run. Everything else would build on a trunk that delivers nothing.
+  const openBaseline = () => state.tasks.find(row => row.kind === 'baseline' && row.status !== 'done');
+  const prerequisitesOf = id => {
+    const seen = new Set();
+    const visit = at => { for (const dep of task(at)?.depends ?? []) if (!seen.has(dep)) { seen.add(dep); visit(dep); } };
+    visit(id);
+    return seen;
+  };
+  const heldForBaseline = row => {
+    const baseline = openBaseline();
+    return Boolean(baseline) && baseline.id !== row.id && !prerequisitesOf(baseline.id).has(row.id);
+  };
+  const ready = row => row.status === 'pending' && row.depends.every(id => task(id)?.status === 'done') && !heldForBaseline(row);
 
   function chooseMachine(row, machines, wanted, wantedAgent) {
     const load = name => running().filter(attempt => attempt.machine === name).length;
@@ -685,6 +698,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     if (result.ok) {
       attempt.commit = result.commit;
       row.status = 'done';
+      if (row.kind === 'baseline') state.baseline = { taskId: row.id, commit: result.commit, at: now() };
       state.counters.replans = 0;
     } else {
       attempt.reason = result.reason;
@@ -710,9 +724,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       ...(shared ? { sharedFolder: `${shared.path} on ${shared.machine}, copied to each worker's machine; a task writes large files to $PSV_SHARED/<task id>/` } : {}),
       maxFileMb,
       ...(localOnly ? { mode: 'local: every task runs on this machine, several at once' } : {}),
+      ...(state.tasks.some(row => row.kind === 'baseline') ? { baseline: state.baseline ? { taskId: state.baseline.taskId, commit: state.baseline.commit }
+        : `not accepted yet: until ${openBaseline()?.id} is done, only it and the tasks it depends on are dispatched` } : {}),
       integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
       tasks: state.tasks.map(row => ({ id: row.id, title: row.title, status: row.status, depends: row.depends, needs: row.needs,
-        ...(row.agent ? { agent: row.agent } : {}), ...(row.tier ? { tier: row.tier } : {}),
+        ...(row.kind ? { kind: row.kind } : {}), ...(row.agent ? { agent: row.agent } : {}), ...(row.tier ? { tier: row.tier } : {}),
         ...(['pending', 'failed'].includes(row.status) && tierOf(row) !== (row.tier ?? DEFAULT_TIER) ? { nextTier: tierOf(row) } : {}),
         verify: row.verify, attemptsUsed: row.attemptsUsed ?? 0,
         ...(ready(row) ? { ready: true } : {}), ...(row.note ? { note: row.note } : {}) })),
@@ -756,7 +772,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const rows = taskId === undefined ? state.tasks.filter(ready) : [task(taskId)];
       requireThat(taskId === undefined || rows[0], 'UNKNOWN_TASK', `No task ${taskId}`);
       if (taskId !== undefined) requireThat(ready(rows[0]), 'NOT_READY',
-        `${taskId} is ${rows[0].status}${rows[0].status === 'pending' ? ' and waits for ' + rows[0].depends.filter(id => task(id)?.status !== 'done').join(', ') : ''}`);
+        `${taskId} is ${rows[0].status}${rows[0].status === 'pending' ? ' and waits for ' + ([...rows[0].depends.filter(id => task(id)?.status !== 'done'), ...(heldForBaseline(rows[0]) ? [`the baseline ${openBaseline().id}`] : [])].join(', ')) : ''}`);
       const machines = await findMachines({ hc, now });
       await ensureIntegration();
       const dispatched = [];
