@@ -21,7 +21,7 @@ id=$(printf '%s' "$prompt" | sed -n '1s/.*task \\([^:]*\\):.*/\\1/p')
 branch=$(git rev-parse --abbrev-ref HEAD)
 case "$prompt" in *MODE_SILENT*) exit 0 ;; esac
 case "$prompt" in *MODE_SLOW*) sleep 3 ;; esac
-case "$prompt" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
+case "$prompt" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_PARTIAL*) echo part > part.txt ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
 git add -A
 git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
 git push -q origin "HEAD:refs/heads/$branch"
@@ -576,4 +576,19 @@ test('in local mode every task runs on this machine, several at once, with a sha
   assert.deepEqual(next.dispatched.map(row => [row.taskId, row.machine]), [['T4', LOCAL]]);
   await engine.collect({ waitSeconds: 30 });
   assert.equal((await engine.status()).complete, true);
+});
+
+test('a retry is handed the unfinished work the failed attempt pushed', async t => {
+  const { open, hc, repo } = fixture(t);
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'MODE_PARTIAL', verify: 'test -f never.txt' })] });
+  await engine.dispatch();
+  await engine.collect({ waitSeconds: 30 });
+  await engine.dispatch();
+  const first = hc.started[0].argv.at(-1).match(/on branch (psv\/\S+)\./u)[1];
+  assert.match(hc.started[0].argv.at(-1), /commit and push after each finished step/u);
+  assert.doesNotMatch(hc.started[0].argv.at(-1), /unfinished work/u);
+  assert.ok(hc.started[1].argv.at(-1).includes(`pushed unfinished work on branch ${first}`));
+  assert.equal(git(repo, 'show', `${first}:part.txt`), 'part');
+  await engine.collect({ waitSeconds: 30 });
 });

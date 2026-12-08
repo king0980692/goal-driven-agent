@@ -384,7 +384,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return { choice: candidates[0], reasons };
   }
 
-  function workerPrompt(row, branch, sharedPath) {
+  function workerPrompt(row, branch, sharedPath, carried) {
     const previous = state.attempts.filter(attempt => attempt.taskId === row.id && attempt.outcome === 'failed').at(-1);
     return [
       `You are a worker on task ${row.id}: ${row.title}`,
@@ -404,10 +404,26 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       `- The supervisor will merge your branch and, on this machine, run this acceptance command: ${row.verify}`,
       '- Run that command yourself before finishing.',
       '- Run long commands such as training in the foreground and wait until they finish, however long they take. Never leave work running in the background or end your turn to wait for a notification: when you stop, your task is over, and whatever is not committed and pushed is lost.',
+      `- When the work comes in steps (several models, candidates or modules), commit and push after each finished step with the push command below. You may run out of time; what is pushed is handed to the next attempt, and what is not is lost.`,
       `- When finished, commit everything and run: git push origin HEAD:refs/heads/${branch}`,
       '- If you cannot finish, write the reason to BLOCKED.md, commit it and push the same way. Do not wait for answers; nobody is watching.',
       ...(previous ? ['', `The previous attempt failed: ${previous.reason}`] : []),
+      ...(carried ? [`The previous attempt pushed unfinished work on branch ${carried}. Start by taking it over: git fetch -q origin ${carried} && git merge --no-edit FETCH_HEAD (delete BLOCKED.md if it comes along). Keep what is finished and do only what is left.`] : []),
     ].join('\n');
+  }
+
+  // The branch of the task's last failed attempt, when it pushed commits beyond the integration branch, made available to
+  // the new attempt's machine so the worker can take over what was finished (a timeout often ends work half done).
+  async function carryOver(row, fetchFrom) {
+    const previous = state.attempts.filter(attempt => attempt.taskId === row.id && attempt.outcome === 'failed').at(-1);
+    if (!previous) return undefined;
+    const source = previous.fetchFrom ?? origin;
+    const ref = source ? `refs/remotes/psv-worker/${previous.branch}` : `refs/heads/${previous.branch}`;
+    if (source && (await git(['fetch', '-q', source, `+refs/heads/${previous.branch}:${ref}`])).code !== 0) return undefined;
+    const ahead = await git(['rev-list', '--count', `refs/heads/${INTEGRATION}..${ref}`]);
+    if (ahead.code !== 0 || !(Number(ahead.stdout.trim()) > 0)) return undefined;
+    if (fetchFrom && (await git(['push', '-q', '-f', fetchFrom, `${ref}:refs/heads/${previous.branch}`])).code !== 0) return undefined;
+    return previous.branch;
   }
 
   async function startAttempt(row, { machine, agent }, tier, option = {}) {
@@ -422,6 +438,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     if (fetchFrom && fetchFrom !== origin) {
       await gitOk(['push', '-q', fetchFrom, `refs/heads/${INTEGRATION}:refs/heads/${INTEGRATION}`], `copy the integration branch to ${machine.name}`);
     }
+    const carried = await carryOver(row, fetchFrom);
     const setup = [
       'set -e', ...(machine.path ? [`PATH=${shq(machine.path)}`, 'export PATH'] : []), `root=${workRoot}/${shq(projectKey)}`, 'mkdir -p "$root/wt"',
       `free=$(df -Pk "$root" | awk 'NR == 2 { print int($4 / 1048576) }')`,
@@ -468,7 +485,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     const model = own ? option.model : undefined;
     const effort = own ? option.effort : undefined;
     const environment = [...(machine.path ? [`PATH=${machine.path}`] : []), ...(sharedPath ? [`PSV_SHARED=${sharedPath}`] : [])];
-    const argv = [...(environment.length ? ['env', ...environment] : []), ...withEffort(withModel(agentCommands[agent] ?? [agent], model), agent, effort), workerPrompt(row, branch, sharedPath)];
+    const argv = [...(environment.length ? ['env', ...environment] : []), ...withEffort(withModel(agentCommands[agent] ?? [agent], model), agent, effort), workerPrompt(row, branch, sharedPath, carried)];
     const started = await hc.start({ machine: machine.name, name: `psv-${state.runId}-${slug}-a${number}`, cwd: worktree, argv,
       // herdr shows every new agent terminal as a tab in whatever workspace the user has focused; this label keeps
       // workers out of the user's own workspaces, so they appear only in the task's workspace opened below.
