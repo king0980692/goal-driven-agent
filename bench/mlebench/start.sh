@@ -16,4 +16,4 @@ git init -q
 git add -A
 git commit -q -m "competition data provided by MLE-bench"
 goal=$(cat "$here/goal.md")
-hc run --bg --no-parent --name "$(hc_name "$id")" --label herdr-native.hidden=1 --cwd "$run" -- pi-supervisor "$goal"
+hc run --bg --no-parent --name "$(hc_name "$id")" --label herdr-native.hidden=1 --cwd "$run" -- env SSH_CONNECTION=1 pi-supervisor "$goal"
