@@ -395,7 +395,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return { choice: candidates[0], reasons };
   }
 
-  function workerPrompt(row, branch, sharedPath, carried) {
+  function workerPrompt(row, branch, sharedPath, carried, limitMinutes) {
     const previous = state.attempts.filter(attempt => attempt.taskId === row.id && attempt.outcome === 'failed').at(-1);
     return [
       `You are a worker on task ${row.id}: ${row.title}`,
@@ -415,7 +415,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       `- The supervisor will merge your branch and, on this machine, run this acceptance command: ${row.verify}`,
       '- Run that command yourself before finishing.',
       '- Run long commands such as training in the foreground and wait until they finish, however long they take. Never leave work running in the background or end your turn to wait for a notification: when you stop, your task is over, and whatever is not committed and pushed is lost.',
-      `- When the work comes in steps (several models, candidates or modules), commit and push after each finished step with the push command below. You may run out of time; what is pushed is handed to the next attempt, and what is not is lost.`,
+      ...(limitMinutes ? [`- You have ${limitMinutes} minutes, counted from now; then you are stopped. Plan for that: commit and push a first complete result that passes the acceptance command well inside the first half of the time, and only then improve it. Do not spend the time on broad searches (hyperparameter grids, many variants) the task does not ask for, and keep every long command well inside the time left. When less than a fifth of the time is left, stop improving: make sure the best result is committed and pushed.`] : []),
+      `- Commit and push with the push command below after every finished step (the first working result, each model, candidate or module), not only at the end. If you run out of time, what is pushed is handed to the next attempt.`,
       `- When finished, commit everything and run: git push origin HEAD:refs/heads/${branch}`,
       '- If you cannot finish, write the reason to BLOCKED.md, commit it and push the same way. Do not wait for answers; nobody is watching.',
       ...(previous ? ['', `The previous attempt failed: ${previous.reason}`] : []),
@@ -496,7 +497,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     const model = own ? option.model : undefined;
     const effort = own ? option.effort : undefined;
     const environment = [...(machine.path ? [`PATH=${machine.path}`] : []), ...(sharedPath ? [`PSV_SHARED=${sharedPath}`] : [])];
-    const argv = [...(environment.length ? ['env', ...environment] : []), ...withEffort(withModel(agentCommands[agent] ?? [agent], model), agent, effort), workerPrompt(row, branch, sharedPath, carried)];
+    const argv = [...(environment.length ? ['env', ...environment] : []), ...withEffort(withModel(agentCommands[agent] ?? [agent], model), agent, effort), workerPrompt(row, branch, sharedPath, carried, limitMinutes)];
     const started = await hc.start({ machine: machine.name, name: `psv-${state.runId}-${slug}-a${number}`, cwd: worktree, argv,
       // herdr shows every new agent terminal as a tab in whatever workspace the user has focused; this label keeps
       // workers out of the user's own workspaces, so they appear only in the task's workspace opened below.
@@ -673,6 +674,12 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     // The views go first: a herdr pane still attached to a terminal that is killed under it can leave herdr's screen stuck.
     await workspaces?.close(attempt.workspaces).catch(() => {});
     await hc.kill(attempt.terminal);
+    // A worker stopped before it pushed (out of time, or it just ended) may have finished steps committed in its worktree.
+    // Push them to its branch, so the next attempt takes them over instead of starting again. Uncommitted files stay.
+    if (!result.ok && attempt.worktree) {
+      await hc.exec(attempt.machine, `cd ${shq(attempt.worktree)} && git push -q origin ${shq(`HEAD:refs/heads/${attempt.branch}`)}`,
+        { timeoutMs: 120_000 }).catch(() => {});
+    }
     attempt.endedAt = now();
     attempt.outcome = result.ok ? 'done' : 'failed';
     if (result.ok) {

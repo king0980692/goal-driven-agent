@@ -24,6 +24,7 @@ case "$prompt" in *MODE_SLOW*) sleep 3 ;; esac
 case "$prompt" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_PARTIAL*) echo part > part.txt ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
 git add -A
 git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
+case "$prompt" in *MODE_UNPUSHED*) exit 0 ;; esac
 git push -q origin "HEAD:refs/heads/$branch"
 `;
 
@@ -629,6 +630,20 @@ test('in local mode every task runs on this machine, several at once, with a sha
   assert.equal((await engine.status()).complete, true);
 });
 
+test('commits a stopped worker left unpushed are pushed for it and handed to the retry', async t => {
+  const { open, hc, repo } = fixture(t);
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_UNPUSHED', verify: 'test -f never.txt' })] });
+  await engine.dispatch();
+  const settled = (await engine.collect({ waitSeconds: 30 })).settled[0];
+  assert.match(settled.reason, /did not push|pushed no commits/u);
+  const first = hc.started[0].argv.at(-1).match(/on branch (psv\/\S+)\./u)[1];
+  assert.equal(git(repo, 'show', `${first}:T1.txt`), 'done', 'the supervisor pushed the local commit');
+  await engine.dispatch();
+  assert.ok(hc.started[1].argv.at(-1).includes(`pushed unfinished work on branch ${first}`));
+  await engine.collect({ waitSeconds: 30 });
+});
+
 test('a retry is handed the unfinished work the failed attempt pushed', async t => {
   const { open, hc, repo } = fixture(t);
   const engine = await open();
@@ -637,7 +652,8 @@ test('a retry is handed the unfinished work the failed attempt pushed', async t 
   await engine.collect({ waitSeconds: 30 });
   await engine.dispatch();
   const first = hc.started[0].argv.at(-1).match(/on branch (psv\/\S+)\./u)[1];
-  assert.match(hc.started[0].argv.at(-1), /commit and push after each finished step/u);
+  assert.match(hc.started[0].argv.at(-1), /after every finished step/u);
+  assert.match(hc.started[0].argv.at(-1), /You have 60 minutes, counted from now/u);
   assert.doesNotMatch(hc.started[0].argv.at(-1), /unfinished work/u);
   assert.ok(hc.started[1].argv.at(-1).includes(`pushed unfinished work on branch ${first}`));
   assert.equal(git(repo, 'show', `${first}:part.txt`), 'part');
