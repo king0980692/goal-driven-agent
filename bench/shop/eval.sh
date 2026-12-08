@@ -159,7 +159,7 @@ def block_hashes(text):
         out.add(hashlib.sha1(re.sub(r"\s+", "", code).encode()).hexdigest())
     return out
 def structure(root):
-    copies, sizes, bodies = {}, [], {}
+    copies, sizes, bodies, shared, tests_total = {}, [], {}, {}, set()
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in (".git", "node_modules", "acceptance", "data", "dist", "build")]
         for f in files:
@@ -168,6 +168,11 @@ def structure(root):
             text = open(path, encoding="utf-8", errors="replace").read()
             if is_test(rel):
                 for h in block_hashes(text): bodies.setdefault(h, set()).add(rel)
+                if re.search(r"\.(test|spec)\.[a-z]+$", f):
+                    tests_total.add(rel)
+                    for spec in re.findall(r"""(?:from|import)\s*\(?\s*['"](\.{1,2}/[^'"]+)['"]""", text):
+                        target = os.path.normpath(os.path.join(os.path.dirname(rel), spec))
+                        if is_test(target) and not re.search(r"\.(test|spec)\.[a-z]+$", target): shared.setdefault(target, set()).add(rel)
                 for name in set(re.findall(r"^(?:export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|^class\s+([A-Za-z_$][\w$]*)", text, re.M)):
                     copies.setdefault(next(n for n in name if n), []).append(rel)
             else:
@@ -175,7 +180,10 @@ def structure(root):
     dup = {n: sorted(fs) for n, fs in copies.items() if len(fs) > 1}
     sizes.sort(reverse=True)
     same = [fs for fs in bodies.values() if len(fs) > 1]
-    return {"sameCodeInSeveralTestFiles": len(same), "maxCopiesOfSameCode": max((len(fs) for fs in same), default=0),
+    # A shared test module: a file next to the tests, not a test itself, that test files import (helpers, fakes, fixtures).
+    users = set().union(*shared.values()) if shared else set()
+    return {"sharedTestModules": {m: len(u) for m, u in sorted(shared.items())}, "testFilesUsingASharedModule": f"{len(users)}/{len(tests_total)}",
+            "sameCodeInSeveralTestFiles": len(same), "maxCopiesOfSameCode": max((len(fs) for fs in same), default=0),
             "testHelpersDefinedInSeveralFiles": len(dup), "maxCopiesOfOneHelper": max((len(v) for v in dup.values()), default=0),
             "duplicatedHelpers": {n: v for n, v in sorted(dup.items(), key=lambda kv: -len(kv[1]))[:12]},
             "largestSourceFiles": [f"{p} {n}" for n, p in sizes[:3]]}
@@ -190,6 +198,7 @@ if "change" in summary:
     if c["testsAppendedToExisting"]: print("  tests appended to existing test files:", ", ".join(c["testsAppendedToExisting"]))
 st = summary["structure"]
 print(f"structure: {st['testHelpersDefinedInSeveralFiles']} test helpers defined in several files (max {st['maxCopiesOfOneHelper']} copies), {st['sameCodeInSeveralTestFiles']} identical code blocks in several test files (max {st['maxCopiesOfSameCode']}); largest source files: {', '.join(st['largestSourceFiles'])}")
+print(f"  shared test modules: {st['sharedTestModules'] or 'none'}; test files importing one: {st['testFilesUsingASharedModule']}")
 if "atBase" in st: print(f"  before the change: {st['atBase']['testHelpersDefinedInSeveralFiles']} (max {st['atBase']['maxCopiesOfOneHelper']} copies), {st['atBase']['sameCodeInSeveralTestFiles']} identical blocks; largest: {', '.join(st['atBase']['largestSourceFiles'])}")
 for r in summary.get("requirements", []):
     print(f"{r['status'].upper():8} {r['id']:5} {r['title']}  ({r['passed']}/{r['passed'] + r['failed']})")
