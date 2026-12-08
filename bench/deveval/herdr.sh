@@ -71,7 +71,12 @@ for id in "$@"; do
   run_in "$root" "$name-supervisor" "hc attach $name"
   # The Rust viewer (click a task to open its tree); built here on first use, the shell one if that fails.
   viewer="$here/../plan-view/target/release/plan-view"
-  [ -x "$viewer" ] || (cd "$here/../plan-view" && cargo build --release -q) >/dev/null 2>&1 || viewer="$here/../plan-view.sh"
-  run_in "$plan" "$name-plan" "$(shq "$viewer") $(shq "$home/runs/$id/plan.md")"
+  # It is rebuilt when its source is newer, so a pulled change shows up on the next run.
+  { [ -x "$viewer" ] && [ -z "$(find "$here/../plan-view/src" -newer "$viewer" -name '*.rs')" ]; } ||
+    (cd "$here/../plan-view" && cargo build --release -q) >/dev/null 2>&1
+  # The Rust viewer can edit plan.md and then tell the Supervisor, and ask it side questions (btw).
+  if [ -x "$viewer" ]; then view="$(shq "$viewer") $(shq "$home/runs/$id/plan.md") --supervisor $(shq "$name")"
+  else view="$(shq "$here/../plan-view.sh") $(shq "$home/runs/$id/plan.md")"; fi
+  run_in "$plan" "$name-plan" "$view"
   echo "$id: workspace $label on $self ($where)"
 done
