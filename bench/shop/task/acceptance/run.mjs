@@ -190,7 +190,8 @@ const uncovered = fullRun ? criteria.filter(id => !ranCriteria.has(id)) : [];
 console.log('\n=== acceptance summary ===');
 for (const entry of ran) {
   const state = entry.failed ? (entry.passed ? 'PARTIAL' : 'FAIL') : 'PASS';
-  console.log(`${state.padEnd(7)} ${entry.id.padEnd(5)} ${entry.title}  (${entry.passed} passed, ${entry.failed} failed)`);
+  // Requirement first, so a test-result parser never reads these lines as a test called "R-01 ...".
+  console.log(`${entry.id.padEnd(5)} ${state.padEnd(7)} ${entry.title}  (${entry.passed} passed, ${entry.failed} failed)`);
   for (const failure of entry.failures) console.log(`          ✗ ${failure}`);
 }
 if (uncovered.length) console.log(`criteria without a test that ran: ${uncovered.join(', ')}`);

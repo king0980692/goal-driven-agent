@@ -18,7 +18,7 @@ bench/shop/eval.sh --reference    # 改評參考實作,用來確認測試本身�
 | `data/` | 種子商品 30 筆、使用者 3 位 |
 | `acceptance/` | 驗收測試與 runner,只需要 Node.js 22+,不需要 npm 套件 |
 
-說明在 `goal.md`。實作語言、框架、儲存方式由 Supervisor 決定。`reference/` 是參考實作,不會交給 Supervisor。
+說明在 `goal.md`:它寫明了驗收指令怎麼切、交接要交什麼。`goal-minimal.md` 只說要做什麼、之後會有團隊接手,其餘交給 Supervisor 自己判斷,用來測 pi-supervisor 本身是否懂得軟體專案該怎麼驗收與交接(`SHOP_GOAL=goal-minimal.md bench/shop/herdr.sh shop-2`)。實作語言、框架、儲存方式由 Supervisor 決定。`reference/` 是參考實作,不會交給 Supervisor。
 
 ## 驗收測試的設計
 
