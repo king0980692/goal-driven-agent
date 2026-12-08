@@ -96,6 +96,17 @@ export const STARTUP_SCREENS = Object.freeze([
     fail: 'has reached its usage limit', forMinutes: 60 },
 ]);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// The score on the last line of the objective's command: the line itself as a number, or the one number on a labelled
+// line such as "OOF accuracy: 0.81452". A line with several numbers ("fold 5: 0.81") or a percentage is ambiguous, so
+// it gives no score.
+export function scoreOfLine(line) {
+  const text = String(line ?? '').trim();
+  if (text !== '' && Number.isFinite(Number(text))) return Number(text);
+  if (text.includes('%')) return undefined;
+  const found = text.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/giu) ?? [];
+  return found.length === 1 && Number.isFinite(Number(found[0])) ? Number(found[0]) : undefined;
+}
 const identity = ['-c', 'user.name=pi-supervisor', '-c', 'user.email=pi-supervisor@localhost'];
 const shq = value => `'${String(value).replaceAll("'", `'\\''`)}'`;
 const tail = (text, limit = 1500) => (text.length > limit ? '…' + text.slice(-limit) : text).trim();
@@ -456,6 +467,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         '- A result worse than the baseline is a valid negative result: report it as measured and stop. Do not keep tuning to turn it positive, and do not change the evaluation to make it look better. The supervisor measures the result itself; your code is merged only if it earns it, and is otherwise kept on a branch with your evidence.',
         ...(state.objective ? [`- Leave the candidate switched on by default in your branch, even when you measured it worse: the engine runs ${state.objective.command} on your branch exactly as it is, with no flags, and that run is the only result that counts. If you tried several variants, make the best one the default. A flag, setting or default that turns the candidate off means the engine measures the old pipeline, and a branch that scores exactly what the integration branch scores is refused unless the evidence gives "same_score_reason": why the candidate, switched on, really gives the same score.`] : []),
       ] : []),
+      ...(state.objective ? [`- The project's score command is: ${state.objective.command}. Its last line of output must be the ${state.objective.metric} as a bare number and nothing else (for example 0.8145, not "accuracy: 0.8145"); print any other text before it or to stderr.`] : []),
       ...(state.objective?.deliverable ? [`- The project's score is measured with: ${state.objective.command}. If your change alters that score, regenerate ${state.objective.deliverable} with your code and commit it in the same branch, so the two always agree; a branch that changes the score but leaves that file as it was is refused.`] : []),
       ...(state.tasks.some(other => other.outcome) ? [`- Evidence of finished experiments is in experiments/<task id>.json. Code of an experiment that was not merged is on the branch ${CANDIDATES}/<task id>: git fetch -q origin ${CANDIDATES}/<task id> && git merge FETCH_HEAD (or read it with git show).`] : []),
       '- Run long commands such as training in the foreground and wait until they finish, however long they take. Never leave work running in the background or end your turn to wait for a notification: when you stop, your task is over, and whatever is not committed and pushed is lost.',
@@ -708,7 +720,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       if (objective) {
         const run = attempt.machine === LOCAL ? await checkHere(row, attempt, scratch, objective.command) : await checkOn(row, attempt, merged, objective.command);
         const printed = run.stdout.trim().split('\n').at(-1)?.trim() ?? '';
-        if (run.code === 0 && printed !== '' && Number.isFinite(Number(printed))) score = Number(printed);
+        const value = run.code === 0 ? scoreOfLine(printed) : undefined;
+        if (value !== undefined) score = value;
         else {
           const problem = run.code !== 0 ? `${run.timedOut ? 'timed out' : `exited ${run.code}`}: ${tail(run.stdout + run.stderr, 400)}` : `must print the ${objective.metric} as a number on its last line, but printed: ${tail(printed, 200) || '(nothing)'}`;
           // Before the first score exists, ordinary groundwork may come before the code the command needs.

@@ -9,7 +9,7 @@ import { parseProbe } from '../src/machines.mjs';
 import { normalizeObjective, parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
 import { createWorkspaces } from '../src/herdr-workspace.mjs';
 import { nextNudge, waitingReport } from '../src/pi-supervisor-extension.mjs';
-import { BEST, createEngine, projectKeyOf, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
+import { BEST, scoreOfLine, createEngine, projectKeyOf, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 
@@ -593,6 +593,17 @@ test('a Supervisor waiting for workers reports itself as working, with what it w
   const found = /^\x1b\]7501;state=working:app=pi:msg=([A-Za-z0-9+/=]+):progress=33\x1b\\$/u.exec(text);
   assert.ok(found, JSON.stringify(text));
   assert.equal(Buffer.from(found[1], 'base64').toString(), '等待 2 個 Worker：a、b（1/3 完成）');
+});
+
+test('the score is read from a bare number, or the one number on a labelled last line', () => {
+  assert.equal(scoreOfLine('0.81452'), 0.81452);
+  assert.equal(scoreOfLine('OOF accuracy: 0.81452'), 0.81452);
+  assert.equal(scoreOfLine('rmse=1.5e-3'), 0.0015);
+  assert.equal(scoreOfLine('loss -0.25'), -0.25);
+  assert.equal(scoreOfLine('fold 5: 0.81'), undefined, 'two numbers are ambiguous');
+  assert.equal(scoreOfLine('accuracy 81.4%'), undefined, 'a percentage is on another scale');
+  assert.equal(scoreOfLine('done'), undefined);
+  assert.equal(scoreOfLine(''), undefined);
 });
 
 test('machine probes become tags', () => {
