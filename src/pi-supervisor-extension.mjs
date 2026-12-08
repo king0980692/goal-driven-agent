@@ -24,6 +24,14 @@ export function supervisorTools(engine) {
       parameters: schema({
         goal: { ...text, description: 'The goal in the user\'s words. Required for the first plan.' },
         spec: { ...text, description: 'Your expansion of the goal into a complete specification: the user\'s explicit requirements, then every behaviour the goal leaves open with the choice you made and why. Every worker receives it. Required for the first plan; omit it later to keep it.' },
+        objective: { ...schema({
+          command: { ...text, description: 'One shell command, run by the engine in a clean checkout of the merged result on the task\'s machine, that prints the score as a number on its last line. It must be quick (well under 9 minutes), read only committed code and data, and measure on data held out from training.' },
+          metric: { ...text, description: 'Name of the number, e.g. validation_accuracy or log_loss' },
+          direction: { type: 'string', enum: ['maximize', 'minimize'] },
+          protocol: { ...text, description: 'A short name for how the score is measured (data, split, seed, metric), e.g. cv5-seed0-v1. Scores are compared only under the same name: change it whenever the command would measure differently.' },
+          minImprovement: { type: 'number', description: 'How much better than the integration branch an experiment must score to be merged. Default 0: any improvement.' },
+          regressionTolerance: { type: 'number', description: 'How much worse an ordinary task may make the score and still be merged. Leave out for no limit.' },
+        }, ['command', 'direction']), description: 'Only when the goal has one number to improve (a model\'s validation score, a benchmark time). Give it with the first plan; omit it later to keep it. Leave out when the goal has no such number.' },
         tasks: { type: 'array', items: schema({
           id: { ...text, description: 'Short stable ID such as T1 or api-tests' },
           title: text,

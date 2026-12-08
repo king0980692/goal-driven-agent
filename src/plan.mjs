@@ -58,6 +58,28 @@ export function normalizeTask(task) {
   };
 }
 
+// The project's objective, when it has one number to improve: a command that prints it, and how results are compared.
+// Scores are compared only under the same `protocol`, a name for the data, split, seed and metric the command uses.
+export function normalizeObjective(objective) {
+  requireThat(objective && typeof objective === 'object' && !Array.isArray(objective), 'INVALID_PLAN', 'The objective must be an object');
+  const direction = String(objective.direction ?? '').trim().toLowerCase();
+  requireThat(['maximize', 'minimize'].includes(direction), 'INVALID_PLAN', 'The objective\'s direction must be maximize or minimize');
+  const amount = (value, label) => {
+    const number = Number(value);
+    requireThat(Number.isFinite(number) && number >= 0, 'INVALID_PLAN', `The objective's ${label} must be a number of 0 or more`);
+    return number;
+  };
+  const given = value => value !== undefined && value !== null && String(value).trim() !== '';
+  return {
+    metric: given(objective.metric) ? oneLine(String(objective.metric), 'The objective\'s metric', 64) : 'score',
+    direction,
+    command: oneLine(objective.command, 'The objective\'s command', 1000),
+    protocol: given(objective.protocol) ? oneLine(String(objective.protocol), 'The objective\'s protocol', 200) : 'v1',
+    minImprovement: given(objective.minImprovement) ? amount(objective.minImprovement, 'minImprovement') : 0,
+    ...(given(objective.regressionTolerance) ? { regressionTolerance: amount(objective.regressionTolerance, 'regressionTolerance') } : {}),
+  };
+}
+
 export function validateTasks(tasks) {
   requireThat(Array.isArray(tasks) && tasks.length > 0 && tasks.length <= 200, 'INVALID_PLAN',
     'A plan needs between 1 and 200 tasks');
@@ -91,7 +113,9 @@ const STATUS_NAMES = { pending: '待辦', running: '執行中', done: '完成', 
 const FIELD_NAMES = { status: '狀態', kind: '類型', result: '結果', depends: '依賴', dependsMerged: '需合併', needs: '需要', agent: 'agent', tier: '難度', verify: '驗收', note: '備註' };
 const FIELD_KEYS = Object.fromEntries(Object.entries(FIELD_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 const STATUS_KEYS = Object.fromEntries(Object.entries(STATUS_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
-const SECTIONS = { goal: '(?:Goal|目標)', spec: '(?:Spec|規格)', tasks: '(?:Tasks|任務)' };
+const SECTIONS = { goal: '(?:Goal|目標)', spec: '(?:Spec|規格)', objective: '(?:Objective|指標)', tasks: '(?:Tasks|任務)' };
+const OBJECTIVE_NAMES = { metric: '名稱', direction: '方向', command: '指令', protocol: '協定', minImprovement: '最小改善', regressionTolerance: '容許退步' };
+const OBJECTIVE_KEYS = Object.fromEntries(Object.entries(OBJECTIVE_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 
 // Groups tasks into stages by dependency depth: stage 1 needs nothing, stage N waits only for earlier stages. Tasks of one
 // stage can run side by side.
@@ -120,9 +144,15 @@ function stageLines(tasks) {
   });
 }
 
-export function renderPlan({ goal, spec, tasks }) {
+// `overview` is lines about where the project stands (baseline, scores, budgets), written under the stage checklist as
+// "> ..." and, like it, skipped when the file is read back.
+export function renderPlan({ goal, spec, tasks, objective, overview = [] }) {
   const field = (key, value) => `- ${FIELD_NAMES[key]}: ${value}`;
-  const lines = ['# 計畫', '', ...stageLines(tasks), '', '## 目標', '', goal.trim(), '', ...(spec?.trim() ? ['## 規格', '', spec.trim(), ''] : []), '## 任務', ''];
+  const lines = ['# 計畫', '', ...stageLines(tasks), ...(overview.length ? ['', ...overview.map(line => `> ${line}`)] : []), '', '## 目標', '', goal.trim(), '',
+    ...(spec?.trim() ? ['## 規格', '', spec.trim(), ''] : []),
+    ...(objective ? ['## 指標', '', ...Object.keys(OBJECTIVE_NAMES).filter(key => objective[key] !== undefined)
+      .map(key => `- ${OBJECTIVE_NAMES[key]}: ${key === 'command' ? `\`${objective[key]}\`` : objective[key]}`), ''] : []),
+    '## 任務', ''];
   for (const task of tasks) {
     lines.push(`### ${task.id} — ${task.title}`, '', field('status', STATUS_NAMES[task.status ?? 'pending']));
     if (task.kind) lines.push(field('kind', task.kind));
@@ -173,5 +203,15 @@ export function parsePlan(text) {
       status: STATUS_KEYS[fields.status] ?? 'pending',
     });
   }
-  return { goal, spec, tasks };
+  // The objective section, when the file has one; a file without it leaves the objective as it was.
+  let objective;
+  const objectiveText = section('objective');
+  if (objectiveText) {
+    objective = {};
+    for (const line of objectiveText.split('\n')) {
+      const found = /^- ([^:：\s]+)\s*[:：]\s*(.*)$/u.exec(line);
+      if (found && OBJECTIVE_KEYS[found[1]]) objective[OBJECTIVE_KEYS[found[1]]] = found[2].trim().replace(/^`([\s\S]*)`$/u, '$1');
+    }
+  }
+  return { goal, spec, tasks, ...(objective ? { objective } : {}) };
 }

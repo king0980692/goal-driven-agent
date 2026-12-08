@@ -6,11 +6,13 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { hash, requireThat } from './contract.mjs';
 import { EXEC_MAX_SECONDS, LOCAL } from './hc.mjs';
 import { discoverMachines, KNOWN_AGENTS } from './machines.mjs';
-import { DEFAULT_TIER, evidencePath, OUTCOMES, parsePlan, renderPlan, TIERS, validateTasks } from './plan.mjs';
+import { DEFAULT_TIER, evidencePath, normalizeObjective, OUTCOMES, parsePlan, renderPlan, TIERS, validateTasks } from './plan.mjs';
 
 export const INTEGRATION = 'psv/integration';
 // Where the code of an experiment that was not merged is kept, as psv/candidates/<task id>.
 export const CANDIDATES = 'psv/candidates';
+// Points at the commit with the best verified score so far, so it stays reachable and can be handed over at any time.
+export const BEST = 'psv/best';
 export const DEFAULT_BUDGETS = Object.freeze({
   maxAttempts: 3,        // per task between replans: one try plus two retries
   maxReplans: 3,         // consecutive plan rewrites after a failed task, without any task completing
@@ -212,7 +214,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     // plan.md may have been edited by hand since the engine last wrote it, e.g. while collect waited on workers: take the
     // edit in first, so writing the engine's view does not wipe it out.
     await takeHandEdits();
-    const text = renderPlan(state);
+    const text = renderPlan({ ...state, overview: overview() });
     state.planDigest = hash(text);
     await writeFile(statePath + '.tmp', JSON.stringify(state, null, 2));
     await rename(statePath + '.tmp', statePath);
@@ -273,8 +275,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   }
 
   // Applies a new task list. Finished and running tasks are immutable; failed tasks named again get a fresh set of attempts.
-  function applyPlan(goal, tasks, { human, spec }) {
+  function applyPlan(goal, tasks, { human, spec, objective }) {
     const incoming = validateTasks(tasks);
+    const nextObjective = objective === undefined ? undefined : normalizeObjective(objective);
     const next = [];
     for (const row of incoming) {
       const existing = task(row.id);
@@ -297,6 +300,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       }
     }
     state.tasks = next;
+    if (nextObjective) state.objective = nextObjective;
     if (goal !== undefined) {
       requireThat(typeof goal === 'string' && goal.trim() && goal.length <= 8000, 'INVALID_PLAN', 'The goal must be non-empty text');
       state.goal = goal.trim();
@@ -320,7 +324,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const parsed = parsePlan(text);
       requireThat(parsed.tasks.length, 'INVALID_PLAN', 'plan.md has no tasks');
       const fresh = state.tasks.length === 0;
-      applyPlan(parsed.goal || state.goal || undefined, parsed.tasks, { human: true, spec: parsed.spec });
+      applyPlan(parsed.goal || state.goal || undefined, parsed.tasks, { human: true, spec: parsed.spec, objective: parsed.objective });
       if (fresh) {
         // A hand-written plan may already mark work as finished.
         for (const row of parsed.tasks) if (row.status === 'done') task(row.id).status = 'done';
@@ -569,18 +573,18 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   }
 
   // Runs the acceptance command in the local scratch checkout. A check that starts a server gets a port nobody else uses.
-  async function checkHere(row, attempt, scratch) {
+  async function checkHere(row, attempt, scratch, line = row.verify) {
     const port = await new Promise(resolve => {
       const probe = createServer().listen(0, '127.0.0.1', () => { const { port: free } = probe.address(); probe.close(() => resolve(free)); });
     });
-    return command('/bin/sh', ['-c', row.verify], { cwd: scratch, timeoutMs: budgets.verifyMinutes * 60_000,
+    return command('/bin/sh', ['-c', line], { cwd: scratch, timeoutMs: budgets.verifyMinutes * 60_000,
       env: { ...process.env, PSV_PORT: String(port), PORT: String(port), ...(attempt.shared ? { PSV_SHARED: attempt.shared } : {}) } });
   }
 
   // Runs the acceptance command on the machine the worker used, which by construction has what the task needs (a GPU,
   // Linux, a tool). The merged commit travels there through the machine's repository copy; the worker's own checkout
   // is not used. The command's exit code decides, as it does locally.
-  async function checkOn(row, attempt, merged) {
+  async function checkOn(row, attempt, merged, line = row.verify) {
     const machine = (await findMachines({ hc, now })).find(candidate => candidate.name === attempt.machine);
     if (!machine) return { code: 1, stdout: '', stderr: `${attempt.machine} is no longer in hc` };
     const { worker: hub, supervisor: pushTo } = route(machine);
@@ -599,7 +603,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       ...(attempt.shared ? [`PSV_SHARED=${shq(attempt.shared)}`, 'export PSV_SHARED'] : []),
       `PSV_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])' 2>/dev/null || echo $((20000 + $$ % 20000)))`,
       'PORT=$PSV_PORT; export PSV_PORT PORT',
-      `if command -v timeout >/dev/null 2>&1; then timeout ${seconds} sh -c ${shq(row.verify)}; else sh -c ${shq(row.verify)}; fi`,
+      `if command -v timeout >/dev/null 2>&1; then timeout ${seconds} sh -c ${shq(line)}; else sh -c ${shq(line)}; fi`,
       'code=$?',
       'cd "$root/repo"; git worktree remove --force "$dir" >/dev/null 2>&1; rm -rf "$dir"; git worktree prune',
       'exit $code',
@@ -680,12 +684,31 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         const where = attempt.machine === LOCAL ? '' : ` on ${attempt.machine}`;
         return { ok: false, reason: `acceptance command${where} ${check.timedOut ? 'timed out' : `exited ${check.code}`}: ${tail(check.stdout + check.stderr)}` };
       }
+      // The objective, measured by the engine on the merged result before anything reaches the integration branch. A
+      // worker's own numbers are never used.
+      const objective = state.objective;
+      const head = headScore();
+      let score;
+      if (objective) {
+        const run = attempt.machine === LOCAL ? await checkHere(row, attempt, scratch, objective.command) : await checkOn(row, attempt, merged, objective.command);
+        const printed = run.stdout.trim().split('\n').at(-1)?.trim() ?? '';
+        if (run.code === 0 && printed !== '' && Number.isFinite(Number(printed))) score = Number(printed);
+        else {
+          const problem = run.code !== 0 ? `${run.timedOut ? 'timed out' : `exited ${run.code}`}: ${tail(run.stdout + run.stderr, 400)}` : `must print the ${objective.metric} as a number on its last line, but printed: ${tail(printed, 200) || '(nothing)'}`;
+          // Before the first score exists, ordinary groundwork may come before the code the command needs.
+          if (row.kind || head) return { ok: false, reason: `the objective's score command (${objective.command}) ${problem}` };
+        }
+        const allowed = objective.regressionTolerance;
+        if (score !== undefined && head && row.kind !== 'experiment' && allowed !== undefined && gainOf(score, head.score) < -allowed) {
+          return { ok: false, reason: `${objective.metric} would go from ${head.score} to ${score}, a regression beyond the allowed ${allowed}; nothing was merged` };
+        }
+      }
       const sent = await sendShared(row, attempt);
       if (!sent.ok) return sent;
       let accepted = merged;
       let experiment;
       if (row.kind === 'experiment') {
-        experiment = await recordExperiment(row, attempt, { scratch, base, merged, ref });
+        experiment = await recordExperiment(row, attempt, { scratch, base, merged, ref, score, head });
         if (!experiment.ok) return experiment;
         accepted = experiment.commit;
       }
@@ -694,7 +717,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         requireThat(push.code === 0, 'GIT_FAILED', `Could not publish the integration branch: ${tail(push.stderr, 400)}`);
       }
       await gitOk(['update-ref', `refs/heads/${INTEGRATION}`, accepted, base], 'advance integration branch');
-      return { ok: true, commit: accepted, ...(experiment ? { outcome: experiment.outcome, integrated: experiment.integrated, candidate: experiment.candidate } : {}) };
+      return { ok: true, commit: accepted, ...(score !== undefined ? { score } : {}),
+        ...(experiment ? { outcome: experiment.outcome, integrated: experiment.integrated, candidate: experiment.candidate } : {}) };
     } finally {
       await git(['worktree', 'remove', '--force', scratch]);
     }
@@ -704,7 +728,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // itself established added under "engine", always goes onto the integration branch, so every later task can read it
   // and it survives a restart. Its code goes there only when the result earns it; otherwise the code stays on
   // psv/candidates/<id> and the integration branch gets the evidence file alone.
-  async function recordExperiment(row, attempt, { scratch, base, merged, ref }) {
+  // With an objective, the engine's own measurement decides: the code is merged, and the experiment counted positive,
+  // only when the merged result beats the integration branch's score by the objective's minimum improvement under the
+  // same protocol. Without an objective nothing can be measured, so the code is never merged by itself.
+  async function recordExperiment(row, attempt, { scratch, base, merged, ref, score, head }) {
     const path = evidencePath(row.id);
     const invalid = detail => ({ ok: false, reason: `the experiment's evidence ${path} ${detail}` });
     let evidence;
@@ -717,21 +744,70 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }
     if (!evidence.metrics || typeof evidence.metrics !== 'object' || Array.isArray(evidence.metrics)) return invalid('must give "metrics" as an object of measured numbers');
     const candidate = await gitOk(['rev-parse', ref], 'read the experiment branch');
-    const integrated = false;
+    const objective = state.objective;
+    const gain = score !== undefined && head ? gainOf(score, head.score) : undefined;
+    const integrated = gain !== undefined && gain > 0 && gain >= objective.minImprovement;
+    const outcome = gain === undefined ? evidence.outcome : integrated ? 'positive' : evidence.outcome === 'inconclusive' ? 'inconclusive' : 'negative';
     const inScratch = (...args) => command('git', ['-C', scratch, ...identity, ...args]);
     if (!integrated) await inScratch('reset', '-q', '--hard', base);
     const record = { ...evidence, engine: { task_id: row.id, attempt_id: `${row.id}-a${attempt.number}`, base_commit: base, candidate_commit: candidate,
-      candidate_branch: `${CANDIDATES}/${row.id}`, integrated, machine: attempt.machine, recorded_at: new Date(now()).toISOString() } };
+      candidate_branch: `${CANDIDATES}/${row.id}`, integrated, outcome, machine: attempt.machine, recorded_at: new Date(now()).toISOString(),
+      ...(score !== undefined ? { metric: objective.metric, direction: objective.direction, evaluation_protocol: objective.protocol, score_command: objective.command,
+        verified_score: score, ...(head ? { integration_score: head.score, gain, minimum_improvement: objective.minImprovement } : {}) } : {}) } };
     await mkdir(dirname(join(scratch, path)), { recursive: true });
     await writeFile(join(scratch, path), JSON.stringify(record, null, 2) + '\n');
     await inScratch('add', '-f', '--', path);
-    const committed = await inScratch('commit', '-q', '-m', `Record experiment ${row.id}: ${evidence.outcome}${integrated ? '' : ', code not merged'}`);
+    const committed = await inScratch('commit', '-q', '-m', `Record experiment ${row.id}: ${outcome}${integrated ? '' : ', code not merged'}`);
     if (committed.code !== 0) return { ok: false, reason: `could not record the experiment's evidence: ${tail(committed.stderr || committed.stdout, 300)}` };
     const commit = (await inScratch('rev-parse', 'HEAD')).stdout.trim();
     // The code stays reachable by a name of its own, whatever happens to the attempt's branch.
     await gitOk(['update-ref', `refs/heads/${CANDIDATES}/${row.id}`, candidate], 'keep the experiment branch');
     if (origin) await git(['push', '-q', '-f', 'origin', `${candidate}:refs/heads/${CANDIDATES}/${row.id}`]);
-    return { ok: true, commit, outcome: evidence.outcome, integrated, candidate };
+    return { ok: true, commit, outcome, integrated, candidate };
+  }
+
+  // Scores are comparable only under the objective's current protocol.
+  const gainOf = (score, than) => state.objective.direction === 'minimize' ? than - score : score - than;
+  const headScore = () => state.objective && state.head?.protocol === state.objective.protocol ? state.head : undefined;
+  const bestScore = () => state.objective && state.best?.protocol === state.objective.protocol ? state.best : undefined;
+
+  // Keeps every verified score, and moves the integration branch's score and the best-known result with it. The best
+  // result is a commit that was accepted onto the integration branch, kept reachable as psv/best.
+  async function recordScore(row, attempt, result) {
+    const { metric, direction, protocol } = state.objective;
+    const integrated = result.integrated !== false;
+    const entry = { taskId: row.id, attempt: attempt.number, commit: integrated ? result.commit : result.candidate, score: result.score, metric, direction, protocol, integrated, at: now() };
+    (state.scores ??= []).push(entry);
+    if (integrated) {
+      const best = bestScore();
+      state.head = { commit: result.commit, score: result.score, protocol, taskId: row.id, at: entry.at };
+      if (row.kind === 'baseline') state.baseline.score = result.score;
+      if (!best || gainOf(result.score, best.score) > 0) {
+        state.best = { ...state.head };
+        await gitOk(['update-ref', `refs/heads/${BEST}`, result.commit], 'mark the best result');
+        if (origin) await git(['push', '-q', '-f', 'origin', `${result.commit}:refs/heads/${BEST}`]);
+      }
+    }
+    await journal({ type: 'scored', ...entry, ...(integrated && state.best.commit === result.commit ? { best: true } : {}) });
+  }
+
+  // Where the project stands, for the top of plan.md.
+  function overview() {
+    const lines = [];
+    const baseline = state.tasks.find(row => row.kind === 'baseline');
+    const objective = state.objective;
+    if (baseline) lines.push(state.baseline ? `baseline：${baseline.id} 已通過驗收${state.baseline.score !== undefined ? `（${objective?.metric ?? 'score'} ${state.baseline.score}）` : ''}`
+      : `baseline：${baseline.id} 尚未通過驗收，在此之前只派它與它依賴的任務`);
+    if (objective) {
+      const head = headScore();
+      const best = bestScore();
+      lines.push(`${objective.metric}（${objective.direction === 'minimize' ? '越低越好' : '越高越好'}，協定 ${objective.protocol}）：`
+        + (head ? `${INTEGRATION} ${head.score} · 最佳 ${best.score}（${best.taskId}，分支 ${BEST}）` : '尚無已驗證的分數'));
+    }
+    const unmerged = state.tasks.filter(row => row.outcome && row.integrated === false);
+    if (unmerged.length) lines.push(`未合併的實驗：${unmerged.map(row => `${row.id}（${row.outcome}）`).join('、')}；證據在 experiments/，程式在 ${CANDIDATES}/<id>`);
+    if (state.goal) lines.push(`預算：派工 ${state.counters.dispatches}/${budgets.maxDispatches} · Worker 時間 ${workerMinutes()}/${budgets.maxMinutes} 分`);
+    return lines;
   }
 
   async function settle(attempt, early) {
@@ -761,6 +837,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         row.integrated = result.integrated;
         attempt.candidate = result.candidate;
       }
+      if (result.score !== undefined) {
+        attempt.score = result.score;
+        await recordScore(row, attempt, result);
+      }
       state.counters.replans = 0;
     } else {
       attempt.reason = result.reason;
@@ -775,7 +855,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     await save();
     return { taskId: row.id, attempt: attempt.number, machine: attempt.machine, agent: attempt.agent, outcome: attempt.outcome,
       ...(result.ok ? (result.outcome ? { experiment: result.outcome, integrated: result.integrated, evidence: evidencePath(row.id),
-        ...(result.integrated ? {} : { codeBranch: `${CANDIDATES}/${row.id}` }) } : {}) : { reason: result.reason, taskStatus: row.status }) };
+        ...(result.integrated ? {} : { codeBranch: `${CANDIDATES}/${row.id}` }) } : {}) : { reason: result.reason, taskStatus: row.status }),
+      ...(result.ok && result.score !== undefined ? { score: result.score } : {}) };
   }
 
   function summary() {
@@ -790,6 +871,12 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       ...(localOnly ? { mode: 'local: every task runs on this machine, several at once' } : {}),
       ...(state.tasks.some(row => row.kind === 'baseline') ? { baseline: state.baseline ? { taskId: state.baseline.taskId, commit: state.baseline.commit }
         : `not accepted yet: until ${openBaseline()?.id} is done, only it and the tasks it depends on are dispatched` } : {}),
+      ...(state.objective ? { objective: state.objective, scores: {
+        ...(state.baseline?.score !== undefined ? { baseline: state.baseline.score } : {}),
+        ...(headScore() ? { integration: headScore().score, best: { score: bestScore().score, taskId: bestScore().taskId, commit: bestScore().commit, branch: BEST } }
+          : { note: 'no verified score yet under this protocol' }),
+        history: (state.scores ?? []).filter(entry => entry.protocol === state.objective.protocol).slice(-12)
+          .map(({ taskId, score, integrated }) => ({ taskId, score, integrated })) } } : {}),
       integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
       tasks: state.tasks.map(row => ({ id: row.id, title: row.title, status: row.status, depends: row.depends, needs: row.needs,
         ...(row.kind ? { kind: row.kind } : {}), ...(row.dependsMerged?.length ? { dependsMerged: row.dependsMerged } : {}),
@@ -815,10 +902,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
 
     plan: () => exclusive(async () => { await adoptPlanFile(); return { ...summary(), tasks: state.tasks.map(({ attemptsUsed, ...row }) => row) }; }),
 
-    writePlan: ({ goal, spec, tasks }) => exclusive(async () => {
+    writePlan: ({ goal, spec, tasks, objective }) => exclusive(async () => {
       await adoptPlanFile();
       requireThat(!state.stopped, 'STOPPED', `The supervisor has stopped: ${state.stopped?.reason}`);
-      applyPlan(goal, tasks, { human: false, spec });
+      applyPlan(goal, tasks, { human: false, spec, objective });
       await journal({ type: 'plan_written', goal: state.goal, tasks: state.tasks.map(row => row.id), replans: state.counters.replans });
       await save();
       return summary();

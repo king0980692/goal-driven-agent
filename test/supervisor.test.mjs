@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createHc, LOCAL } from '../src/hc.mjs';
 import { parseProbe } from '../src/machines.mjs';
-import { parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
+import { normalizeObjective, parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
 import { createWorkspaces } from '../src/herdr-workspace.mjs';
 import { nextNudge } from '../src/pi-supervisor-extension.mjs';
-import { createEngine, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
+import { BEST, createEngine, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 
@@ -23,6 +23,8 @@ case "$prompt" in *MODE_SILENT*) exit 0 ;; esac
 case "$prompt" in *MODE_SLOW*) sleep 3 ;; esac
 case "$prompt" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_PARTIAL*) echo part > part.txt ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
 case "$prompt" in *MODE_EXP_NEG*) mkdir -p experiments; printf '{"hypothesis":"h","outcome":"negative","baseline_metrics":{"acc":0.8},"metrics":{"acc":0.7},"reproduction_command":"sh run.sh","conclusion":"worse than the baseline"}' > "experiments/$id.json" ;; esac
+case "$prompt" in *MODE_SCORE_*) printf '%s' "$prompt" | sed -n 's/.*MODE_SCORE_\\([0-9.]*\\).*/\\1/p' | head -1 > score.txt ;; esac
+case "$prompt" in *MODE_NOSCORE*) rm -f score.txt ;; esac
 case "$prompt" in *MODE_EXP_BROKEN*) mkdir -p experiments; printf '{"outcome":"great"}' > "experiments/$id.json" ;; esac
 git add -A
 git -c user.name=worker -c user.email=worker@localhost commit -qm "work on $id"
@@ -264,6 +266,60 @@ test('an experiment without valid evidence is a failed attempt, not a result', a
   await engine.dispatch();
   await engine.collect({ waitSeconds: 30 });
   await engine.collect({ waitSeconds: 30 });
+});
+
+test('the engine scores every merged result, merges experiments only when they improve, and keeps the best one', async t => {
+  const { open, repo } = fixture(t, { budgets: { maxAttempts: 1 } });
+  const engine = await open();
+  const objective = { command: 'cat score.txt', metric: 'acc', direction: 'maximize', minImprovement: 0.01, regressionTolerance: 0.05, protocol: 'p1' };
+  const one = async (id, extra) => {
+    const planned = await engine.status();
+    await engine.writePlan({ tasks: [...planned.tasks.map(({ id, title, verify, depends, kind }) => ({ id, title, verify, depends, kind, description: 'kept' })), taskOf(id, extra)] });
+    await engine.dispatch({ taskId: id });
+    return (await engine.collect({ waitSeconds: 30 })).settled[0];
+  };
+  await engine.writePlan({ goal: 'g', objective, tasks: [taskOf('early'), taskOf('base', { kind: 'baseline', depends: ['early'], description: 'Create base.txt MODE_SCORE_0.80' })] });
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /## 指標\n\n- 名稱: acc\n- 方向: maximize\n- 指令: `cat score.txt`\n- 協定: p1/u);
+  assert.deepEqual(parsePlan(readFileSync(join(repo, 'plan.md'), 'utf8')).objective.command, 'cat score.txt');
+  await engine.dispatch();
+  assert.equal((await engine.collect({ waitSeconds: 30 })).settled[0].outcome, 'done', 'groundwork before the first score may leave the command failing');
+  await engine.dispatch();
+  const based = await engine.collect({ waitSeconds: 30 });
+  assert.equal(based.settled[0].score, 0.8);
+  assert.deepEqual([based.scores.baseline, based.scores.integration, based.scores.best.score], [0.8, 0.8, 0.8]);
+
+  // The worker calls its result negative, but the engine measures an improvement: its code is merged.
+  const better = await one('up', { kind: 'experiment', description: 'Create up.txt MODE_EXP_NEG MODE_SCORE_0.90' });
+  assert.deepEqual([better.experiment, better.integrated, better.score], ['positive', true, 0.9]);
+  const bestCommit = git(repo, 'rev-parse', INTEGRATION);
+  assert.equal(git(repo, 'rev-parse', BEST), bestCommit);
+  assert.equal(JSON.parse(git(repo, 'show', `${INTEGRATION}:experiments/up.json`)).engine.verified_score, 0.9);
+
+  // Better than the baseline but not than the trunk by the minimum: evidence only, the best result stays.
+  const close = await one('close', { kind: 'experiment', description: 'Create close.txt MODE_EXP_NEG MODE_SCORE_0.905' });
+  assert.deepEqual([close.outcome, close.experiment, close.integrated], ['done', 'negative', false]);
+  assert.equal(git(repo, 'show', `${INTEGRATION}:score.txt`), '0.90');
+  assert.equal(JSON.parse(git(repo, 'show', `${INTEGRATION}:experiments/close.json`)).engine.integration_score, 0.9);
+
+  // An ordinary task may lower the score within the tolerance: merged, the trunk's score follows, the best does not.
+  const feature = await one('feature', { description: 'Create feature.txt MODE_SCORE_0.88' });
+  assert.deepEqual([feature.outcome, feature.score], ['done', 0.88]);
+  const broken = await one('broken', { description: 'Create broken.txt MODE_SCORE_0.50' });
+  assert.match(broken.reason, /acc would go from 0\.88 to 0\.5, a regression beyond the allowed 0\.05/u);
+  const unscored = await one('unscored', { description: 'Create unscored.txt MODE_NOSCORE' });
+  assert.match(unscored.reason, /score command \(cat score\.txt\) exited/u);
+
+  const after = await (await open()).status();
+  assert.deepEqual([after.scores.baseline, after.scores.integration, after.scores.best.score, after.scores.best.taskId], [0.8, 0.88, 0.9, 'up']);
+  assert.equal(after.scores.best.commit, bestCommit);
+  assert.equal(git(repo, 'rev-parse', BEST), bestCommit, 'the best result is still reachable after a restart');
+  assert.equal(git(repo, 'show', `${BEST}:score.txt`), '0.90');
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /> acc（越高越好，協定 p1）：psv\/integration 0\.88 · 最佳 0\.9（up，分支 psv\/best）/u);
+
+  // Under a new protocol the old scores are not compared: an experiment cannot be shown to improve until there is a score.
+  await engine.writePlan({ objective: { ...objective, protocol: 'p2' }, tasks: (await engine.status()).tasks.map(({ id, title, verify, depends, kind }) => ({ id, title, verify, depends, kind, description: 'kept' })) });
+  assert.equal((await engine.status()).scores.note, 'no verified score yet under this protocol');
+  assert.throws(() => normalizeObjective({ command: 'x', direction: 'up' }), /maximize or minimize/u);
 });
 
 test('work in flight survives a supervisor restart', async t => {
