@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createHc, LOCAL } from '../src/hc.mjs';
 import { parseProbe } from '../src/machines.mjs';
-import { normalizeObjective, parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
+import { testResults, normalizeObjective, parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
 import { createWorkspaces } from '../src/herdr-workspace.mjs';
 import { nextNudge, waitingReport } from '../src/pi-supervisor-extension.mjs';
 import { BEST, scoreOfLine, createEngine, projectKeyOf, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
@@ -604,6 +604,35 @@ test('the score is read from a bare number, or the one number on a labelled last
   assert.equal(scoreOfLine('accuracy 81.4%'), undefined, 'a percentage is on another scale');
   assert.equal(scoreOfLine('done'), undefined);
   assert.equal(scoreOfLine(''), undefined);
+});
+
+test('the regression command: a merge that makes a test fail that passed before is refused, a rename is not', async t => {
+  assert.deepEqual([...testResults('ok 1 - a\n    not ok 2 - b\nok 3 - c # SKIP\nPASS d\nFAIL: e\nok 4 - b').passed], ['a', 'd']);
+  const { open, repo } = fixture(t, { budgets: { maxAttempts: 1 } });
+  const engine = await open();
+  // Every committed .txt file is a test; a file named BROKEN-<x>.txt makes test <x>.txt fail.
+  const regression = { command: 'for f in *.txt; do case $f in BROKEN-*) echo "not ok - ${f#BROKEN-}";; *) echo "ok - $f";; esac; done' };
+  const add = async (id, extra = {}) => {
+    const planned = await engine.status();
+    await engine.writePlan({ goal: 'g', regression, tasks: [...planned.tasks.map(({ id, title, verify, depends }) => ({ id, title, verify, depends, description: 'kept' })), taskOf(id, extra)] });
+    await engine.dispatch({ taskId: id });
+    return (await engine.collect({ waitSeconds: 30 })).settled[0];
+  };
+  assert.equal((await add('base')).outcome, 'done');
+  assert.equal((await add('a')).outcome, 'done');
+  assert.deepEqual([(await engine.status()).regression.passing, (await engine.status()).regression.recordedBy], [2, 'a']);
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /## 回歸\n\n- 指令: `for f in/u);
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /> 回歸：psv\/integration 上 2 個測試通過（a 合併後）/u);
+  assert.deepEqual(parsePlan(readFileSync(join(repo, 'plan.md'), 'utf8')).regression, regression);
+  const breaks = await add('BROKEN-a');
+  assert.equal(breaks.outcome, 'failed');
+  assert.match(breaks.reason, /breaks tests that passed on the integration branch.*now failing: a\.txt/u);
+  assert.equal(git(repo, 'show', `${INTEGRATION}:a.txt`), 'done');
+  assert.throws(() => git(repo, 'show', `${INTEGRATION}:BROKEN-a.txt`), 'nothing was merged');
+  // A test renamed (a.txt gone, more passing than before) is not a regression.
+  const renamed = await add('c', { description: 'Create c.txt; the fixture cannot delete, so this only adds' });
+  assert.equal(renamed.outcome, 'done');
+  assert.equal((await engine.status()).regression.passing, 3);
 });
 
 test('machine probes become tags', () => {

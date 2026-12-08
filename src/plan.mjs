@@ -86,6 +86,35 @@ export function normalizeObjective(objective) {
   };
 }
 
+// The project's regression command, when it has a test suite: the engine runs it on every merged result and refuses a
+// merge that turns a test it saw passing into a failing one. The command reports each test on a line of its own, as TAP
+// ("ok 3 - name", "not ok 4 - name") or as "PASS name" / "FAIL name"; its exit code is not used, since a suite that is
+// only partly built fails as a whole.
+export function normalizeRegression(regression) {
+  requireThat(regression && typeof regression === 'object' && !Array.isArray(regression), 'INVALID_PLAN', 'The regression must be an object');
+  return { command: oneLine(regression.command, 'The regression command', 1000) };
+}
+
+// The tests a regression command reported as passing and as failing. A name reported both ways counts as failing; skipped
+// and to-do tests count as neither.
+export function testResults(output) {
+  const passed = new Set();
+  const failed = new Set();
+  for (const line of String(output ?? '').split('\n')) {
+    const tap = /^\s*(not ok|ok)\b\s*\d*\s*(?:-\s*)?(.*?)\s*$/iu.exec(line);
+    const plain = tap ? undefined : /^\s*(PASS|FAIL)(?:\s*[:\-]\s*|\s+)(.+?)\s*$/u.exec(line);
+    const found = tap ?? plain;
+    if (!found) continue;
+    let name = found[2];
+    if (/#\s*(SKIP|TODO)\b/iu.test(name)) continue;
+    name = name.replace(/\s+#.*$/u, '').trim();
+    if (!name) continue;
+    (/^(ok|PASS)$/iu.test(found[1]) ? passed : failed).add(name);
+  }
+  for (const name of failed) passed.delete(name);
+  return { passed, failed };
+}
+
 export function validateTasks(tasks) {
   requireThat(Array.isArray(tasks) && tasks.length > 0 && tasks.length <= 200, 'INVALID_PLAN',
     'A plan needs between 1 and 200 tasks');
@@ -119,7 +148,7 @@ const STATUS_NAMES = { pending: '待辦', running: '執行中', done: '完成', 
 const FIELD_NAMES = { status: '狀態', kind: '類型', result: '結果', depends: '依賴', dependsMerged: '需合併', needs: '需要', agent: 'agent', tier: '難度', verify: '驗收', note: '備註' };
 const FIELD_KEYS = Object.fromEntries(Object.entries(FIELD_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 const STATUS_KEYS = Object.fromEntries(Object.entries(STATUS_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
-const SECTIONS = { goal: '(?:Goal|目標)', spec: '(?:Spec|規格)', objective: '(?:Objective|指標)', tasks: '(?:Tasks|任務)' };
+const SECTIONS = { goal: '(?:Goal|目標)', spec: '(?:Spec|規格)', objective: '(?:Objective|指標)', regression: '(?:Regression|回歸)', tasks: '(?:Tasks|任務)' };
 const OBJECTIVE_NAMES = { metric: '名稱', direction: '方向', command: '指令', protocol: '協定', minImprovement: '最小改善', regressionTolerance: '容許退步', deliverable: '成果' };
 const OBJECTIVE_KEYS = Object.fromEntries(Object.entries(OBJECTIVE_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 
@@ -152,12 +181,13 @@ function stageLines(tasks) {
 
 // `overview` is lines about where the project stands (baseline, scores, budgets), written under the stage checklist as
 // "> ..." and, like it, skipped when the file is read back.
-export function renderPlan({ goal, spec, tasks, objective, overview = [] }) {
+export function renderPlan({ goal, spec, tasks, objective, regression, overview = [] }) {
   const field = (key, value) => `- ${FIELD_NAMES[key]}: ${value}`;
   const lines = ['# 計畫', '', ...stageLines(tasks), ...(overview.length ? ['', ...overview.map(line => `> ${line}`)] : []), '', '## 目標', '', goal.trim(), '',
     ...(spec?.trim() ? ['## 規格', '', spec.trim(), ''] : []),
     ...(objective ? ['## 指標', '', ...Object.keys(OBJECTIVE_NAMES).filter(key => objective[key] !== undefined)
       .map(key => `- ${OBJECTIVE_NAMES[key]}: ${['command', 'deliverable'].includes(key) ? `\`${objective[key]}\`` : objective[key]}`), ''] : []),
+    ...(regression ? ['## 回歸', '', `- 指令: \`${regression.command}\``, ''] : []),
     '## 任務', ''];
   for (const task of tasks) {
     lines.push(`### ${task.id} — ${task.title}`, '', field('status', STATUS_NAMES[task.status ?? 'pending']));
@@ -219,5 +249,8 @@ export function parsePlan(text) {
       if (found && OBJECTIVE_KEYS[found[1]]) objective[OBJECTIVE_KEYS[found[1]]] = found[2].trim().replace(/^`([\s\S]*)`$/u, '$1');
     }
   }
-  return { goal, spec, tasks, ...(objective ? { objective } : {}) };
+  // The regression section, likewise.
+  const regressionText = section('regression');
+  const regressionCommand = /^- (?:指令|command)\s*[:：]\s*(.*)$/mu.exec(regressionText)?.[1].trim().replace(/^`([\s\S]*)`$/u, '$1');
+  return { goal, spec, tasks, ...(objective ? { objective } : {}), ...(regressionCommand ? { regression: { command: regressionCommand } } : {}) };
 }

@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { hash, requireThat } from './contract.mjs';
 import { EXEC_MAX_SECONDS, LOCAL } from './hc.mjs';
 import { discoverMachines, KNOWN_AGENTS } from './machines.mjs';
-import { DEFAULT_TIER, evidencePath, normalizeObjective, OUTCOMES, parsePlan, renderPlan, TIERS, validateTasks } from './plan.mjs';
+import { DEFAULT_TIER, evidencePath, normalizeObjective, normalizeRegression, OUTCOMES, parsePlan, renderPlan, testResults, TIERS, validateTasks } from './plan.mjs';
 
 export const INTEGRATION = 'psv/integration';
 // Where the code of an experiment that was not merged is kept, as psv/candidates/<task id>.
@@ -297,9 +297,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   }
 
   // Applies a new task list. Finished and running tasks are immutable; failed tasks named again get a fresh set of attempts.
-  function applyPlan(goal, tasks, { human, spec, objective }) {
+  function applyPlan(goal, tasks, { human, spec, objective, regression }) {
     const incoming = validateTasks(tasks);
     const nextObjective = objective === undefined ? undefined : normalizeObjective(objective);
+    const nextRegression = regression === undefined ? undefined : normalizeRegression(regression);
     const next = [];
     for (const row of incoming) {
       const existing = task(row.id);
@@ -323,6 +324,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }
     state.tasks = next;
     if (nextObjective) state.objective = nextObjective;
+    // Tests seen passing are compared only under the same command.
+    if (nextRegression) {
+      if (state.regression?.command !== nextRegression.command) delete state.passing;
+      state.regression = nextRegression;
+    }
     if (goal !== undefined) {
       requireThat(typeof goal === 'string' && goal.trim() && goal.length <= 8000, 'INVALID_PLAN', 'The goal must be non-empty text');
       state.goal = goal.trim();
@@ -346,7 +352,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const parsed = parsePlan(text);
       requireThat(parsed.tasks.length, 'INVALID_PLAN', 'plan.md has no tasks');
       const fresh = state.tasks.length === 0;
-      applyPlan(parsed.goal || state.goal || undefined, parsed.tasks, { human: true, spec: parsed.spec, objective: parsed.objective });
+      applyPlan(parsed.goal || state.goal || undefined, parsed.tasks, { human: true, spec: parsed.spec, objective: parsed.objective, regression: parsed.regression });
       if (fresh) {
         // A hand-written plan may already mark work as finished.
         for (const row of parsed.tasks) if (row.status === 'done') task(row.id).status = 'done';
@@ -470,6 +476,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       ...(state.objective ? [`- The project's score command is: ${state.objective.command}. Its last line of output must be the ${state.objective.metric} as a bare number and nothing else (for example 0.8145, not "accuracy: 0.8145"); print any other text before it or to stderr.`] : []),
       ...(state.objective?.deliverable ? [`- The project's score is measured with: ${state.objective.command}. If your change alters that score, regenerate ${state.objective.deliverable} with your code and commit it in the same branch, so the two always agree; a branch that changes the score but leaves that file as it was is refused.`] : []),
       ...(state.tasks.some(other => other.outcome) ? [`- Evidence of finished experiments is in experiments/<task id>.json. Code of an experiment that was not merged is on the branch ${CANDIDATES}/<task id>: git fetch -q origin ${CANDIDATES}/<task id> && git merge FETCH_HEAD (or read it with git show).`] : []),
+      '- Leave the repository so a person can keep developing it: commit source, tests and small configuration only. Never commit installed dependencies, build outputs, logs, caches or local databases; list them in .gitignore.',
+      ...(state.regression ? [`- The engine runs ${state.regression.command} on the merged result: every test that passed on the integration branch must still pass, or nothing is merged. Run it yourself before you push.`] : []),
       '- Run long commands such as training in the foreground and wait until they finish, however long they take. Never leave work running in the background or end your turn to wait for a notification: when you stop, your task is over, and whatever is not committed and pushed is lost.',
       ...(limitMinutes ? [`- You have ${limitMinutes} minutes, counted from now; then you are stopped. Plan for that: commit and push a first complete result that passes the acceptance command well inside the first half of the time, and only then improve it. Do not spend the time on broad searches (hyperparameter grids, many variants) the task does not ask for, and keep every long command well inside the time left. When less than a fifth of the time is left, stop improving: make sure the best result is committed and pushed.`] : []),
       `- Commit and push with the push command below after every finished step (the first working result, each model, candidate or module), not only at the end. If you run out of time, what is pushed is handed to the next attempt.`,
@@ -739,6 +747,32 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
           return { ok: false, reason: `${objective.metric} changed from ${head.score} to ${score}, but ${objective.deliverable} is the same as on the integration branch: it was not regenerated with the new code. Regenerate it, commit it and push; nothing was merged` };
         }
       }
+      // The regression command, run by the engine on the merged result: no test it saw passing on the integration branch
+      // may fail now. Tests may be renamed or removed, as long as no fewer pass than before. An experiment whose code is
+      // not going to be merged cannot break anything, so it is not checked.
+      let passing;
+      const codeMerges = row.kind !== 'experiment' || (objective !== undefined && earnsMerge(score, head));
+      if (state.regression && codeMerges) {
+        const run = attempt.machine === LOCAL ? await checkHere(row, attempt, scratch, state.regression.command) : await checkOn(row, attempt, merged, state.regression.command);
+        const { passed, failed } = testResults(run.stdout);
+        const before = state.passing?.command === state.regression.command ? state.passing.tests : undefined;
+        if (run.timedOut) return { ok: false, reason: `the regression command (${state.regression.command}) timed out; nothing was merged` };
+        if (before?.length && !passed.size && !failed.size) {
+          return { ok: false, reason: `the regression command (${state.regression.command}) reported no test results (exit ${run.code}): ${tail(run.stdout + run.stderr, 400)}; nothing was merged` };
+        }
+        if (before?.length) {
+          const broken = before.filter(name => failed.has(name));
+          const gone = before.filter(name => !passed.has(name) && !failed.has(name));
+          if (broken.length || (gone.length && passed.size < before.length)) {
+            const list = names => `${names.slice(0, 15).join('; ')}${names.length > 15 ? `; and ${names.length - 15} more` : ''}`;
+            return { ok: false, reason: `the merge breaks tests that passed on the integration branch (${state.regression.command}): `
+              + (broken.length ? `now failing: ${list(broken)}` : '') + (broken.length && gone.length ? '; ' : '')
+              + (gone.length && passed.size < before.length ? `no longer reported, and fewer tests pass (${passed.size} instead of ${before.length}): ${list(gone)}` : '')
+              + '. Fix them in this branch, commit and push; nothing was merged' };
+          }
+        }
+        if (passed.size || failed.size) passing = [...passed].sort();
+      }
       const sent = await sendShared(row, attempt);
       if (!sent.ok) return sent;
       let accepted = merged;
@@ -753,7 +787,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         requireThat(push.code === 0, 'GIT_FAILED', `Could not publish the integration branch: ${tail(push.stderr, 400)}`);
       }
       await gitOk(['update-ref', `refs/heads/${INTEGRATION}`, accepted, base], 'advance integration branch');
-      return { ok: true, commit: accepted, ...(score !== undefined ? { score } : {}),
+      return { ok: true, commit: accepted, ...(score !== undefined ? { score } : {}), ...(passing && (!experiment || experiment.integrated) ? { passing } : {}),
         ...(experiment ? { outcome: experiment.outcome, integrated: experiment.integrated, candidate: experiment.candidate } : {}) };
     } finally {
       await git(['worktree', 'remove', '--force', scratch]);
@@ -872,6 +906,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       lines.push(`${objective.metric}（${objective.direction === 'minimize' ? '越低越好' : '越高越好'}，協定 ${objective.protocol}）：`
         + (head ? `${INTEGRATION} ${head.score} · 最佳 ${best.score}（${best.taskId}，分支 ${BEST}）` : '尚無已驗證的分數'));
     }
+    if (state.regression) lines.push(state.passing?.command === state.regression.command
+      ? `回歸：${INTEGRATION} 上 ${state.passing.tests.length} 個測試通過（${state.passing.taskId} 合併後）；之後的合併不得讓它們失敗`
+      : '回歸：尚無測試結果，第一個合併後開始記錄');
     const unmerged = state.tasks.filter(row => row.outcome && row.integrated === false);
     if (unmerged.length) lines.push(`未合併的實驗：${unmerged.map(row => `${row.id}（${row.outcome}）`).join('、')}；證據在 experiments/，程式在 ${CANDIDATES}/<id>`);
     const more = unexplored();
@@ -980,6 +1017,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       attempt.commit = result.commit;
       row.status = 'done';
       if (row.kind === 'baseline') state.baseline = { taskId: row.id, commit: result.commit, at: now() };
+      if (result.passing) {
+        state.passing = { command: state.regression.command, tests: result.passing, taskId: row.id, commit: result.commit };
+        await journal({ type: 'regression', taskId: row.id, passing: result.passing.length });
+      }
       if (result.outcome) {
         row.outcome = result.outcome;
         row.integrated = result.integrated;
@@ -1029,6 +1070,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
           : { note: 'no verified score yet under this protocol' }),
         history: (state.scores ?? []).filter(entry => entry.protocol === state.objective.protocol).slice(-12)
           .map(({ taskId, score, integrated }) => ({ taskId, score, integrated })) } } : {}),
+      ...(state.regression ? { regression: { command: state.regression.command,
+        ...(state.passing?.command === state.regression.command ? { passing: state.passing.tests.length, recordedBy: state.passing.taskId } : { note: 'no test results recorded yet' }) } } : {}),
       integrationBranch: INTEGRATION, hub: origin ?? 'no origin remote: the repository is copied to each machine over ssh',
       tasks: state.tasks.map(row => ({ id: row.id, title: row.title, status: row.status, depends: row.depends, needs: row.needs,
         ...(row.kind ? { kind: row.kind } : {}), ...(row.dependsMerged?.length ? { dependsMerged: row.dependsMerged } : {}),
@@ -1054,13 +1097,13 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
 
     plan: () => exclusive(async () => { await adoptPlanFile(); return { ...summary(), tasks: state.tasks.map(({ attemptsUsed, ...row }) => row) }; }),
 
-    writePlan: ({ goal, spec, tasks, objective }) => exclusive(async () => {
+    writePlan: ({ goal, spec, tasks, objective, regression }) => exclusive(async () => {
       await adoptPlanFile();
       requireThat(!state.stopped, 'STOPPED', `The supervisor has stopped: ${state.stopped?.reason}`);
       // Without a threshold above the measurement's own noise, chance differences are merged as improvements.
       requireThat(objective === undefined || Number(objective?.minImprovement) > 0, 'INVALID_PLAN',
         'The objective needs minImprovement greater than 0: the smallest gain that is more than noise for this measurement. For a rate measured on n held-out examples that is at least one standard error, sqrt(p*(1-p)/n) (0.0044 for 81% on 7800 rows), or the spread of the score over a few seeds; for an exactly repeatable measurement, its smallest meaningful step.');
-      applyPlan(goal, tasks, { human: false, spec, objective });
+      applyPlan(goal, tasks, { human: false, spec, objective, regression });
       await journal({ type: 'plan_written', goal: state.goal, tasks: state.tasks.map(row => row.id), replans: state.counters.replans });
       await save();
       return summary();

@@ -33,6 +33,9 @@ export function supervisorTools(engine) {
           deliverable: { ...text, description: 'Path of the committed file the project hands over, when there is one (e.g. submission/submission.csv). The engine then refuses any merge that changes the score but leaves this file unchanged, so the code and the file it produces always agree.' },
           regressionTolerance: { type: 'number', description: 'How much worse an ordinary task may make the score and still be merged. Leave out for no limit.' },
         }, ['command', 'direction', 'minImprovement']), description: 'Only when the goal has one number to improve (a model\'s validation score, a benchmark time). Give it with the first plan; omit it later to keep it. Leave out when the goal has no such number.' },
+        regression: { ...schema({
+          command: { ...text, description: 'One shell command that runs the project\'s whole test suite (including acceptance tests the repository came with) in a clean checkout and reports every test on a line of its own, as TAP ("ok 3 - name" / "not ok 4 - name", e.g. node --test --test-reporter=tap) or as "PASS name" / "FAIL name". Its exit code is ignored, so it may fail while the suite is only partly built. Must finish well under 9 minutes.' },
+        }, ['command']), description: 'When the project has, or will have, a test suite. The engine runs the command on every merged result and refuses a merge that makes a test it saw passing fail, so later tasks cannot silently break earlier ones. Give it with the first plan; omit it later to keep it.' },
         tasks: { type: 'array', items: schema({
           id: { ...text, description: 'Short stable ID such as T1 or api-tests' },
           title: text,
