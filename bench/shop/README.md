@@ -34,6 +34,24 @@ bench/shop/eval.sh --reference    # 改評參考實作,用來確認測試本身�
 - **LightPanda 的 CDP 用法**:`acceptance/lib/browser.mjs` 是不依賴任何套件的小型 CDP client,直接用 Node 內建的 WebSocket。LightPanda 不排版、不能截圖,所以 PRD 規定畫面上不顯示的元素就不要放在 DOM 裡(或依規定設為 `disabled`)。
 - **測試要抓得到錯**:參考實作會全數通過(117 個測試約 10 秒)。故意弄壞以下任一處,對應的需求就會變成 PARTIAL:小計算錯、結帳不是全有全無、沒檢查訂單擁有者、前端金額格式錯、沒有 deep link。
 
+## 變更需求:測「之後能持續開發」
+
+交接檢查只看得出表面。更直接的測法是真的提一個新需求。`followup/` 是第二版需求 R-12「商品評論」,內容包括:
+
+- `PRD.md` §6
+- `openapi.json` 1.1.0
+- 新增的 api、e2e、contract 測試
+
+測法:
+
+1. `followup.sh shop-1 shop-1r` 把 shop-1 的 `psv/integration`(連同歷史)複製成新的 run,在上面 commit 這份變更需求,再用 `goal-followup.md` 交給 pi-supervisor。這份目標只說「團隊在維護這個 codebase,加上 R-12,原本能用的要繼續能用」。
+2. 用 `herdr.sh shop-1r` 觀察。
+3. 用 `eval.sh shop-1r` 評測。
+
+評測時除了全套測試(舊的 117 條加 R-12 共 135 條),還會在 `summary.json` 的 `change` 寫出這次改動動了多少既有檔案:新檔幾個、改了哪些既有檔、增刪幾行。改動愈集中,代表原本的 codebase 愈好接手。
+
+`eval.sh --reference followup` 用參考實作驗證這套變更需求本身,參考實作會全數通過。
+
 ## 評測
 
 `eval.sh` 會:

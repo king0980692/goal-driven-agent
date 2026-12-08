@@ -106,6 +106,7 @@ async function productPage(id) {
   }
   const quantity = el('input', { testid: 'quantity-input', type: 'number', min: '1', value: '1' });
   const messages = el('div');
+  const reviews = el('section');
   app.replaceChildren(
     el('h1', { testid: 'product-detail-name' }, product.name),
     el('p', { testid: 'product-detail-description' }, product.description),
@@ -125,6 +126,36 @@ async function productPage(id) {
       },
     }, 'Add to cart'),
     messages,
+    reviews,
+  );
+  await renderReviews(product.id, reviews);
+}
+
+async function renderReviews(productId, container) {
+  const data = await api('GET', `/api/products/${productId}/reviews`);
+  const summary = data.count
+    ? `${data.average.toFixed(1)} out of 5 (${data.count} review${data.count === 1 ? '' : 's'})`
+    : 'No reviews yet';
+  const error = el('div');
+  const rating = el('select', { testid: 'review-rating-input' }, [5, 4, 3, 2, 1].map(n => el('option', { value: String(n) }, String(n))));
+  const comment = el('textarea', { testid: 'review-comment-input' });
+  container.replaceChildren(
+    el('h2', {}, 'Reviews'),
+    el('p', { testid: 'review-summary' }, summary),
+    ...data.items.map(r => el('div', { testid: 'review-item', 'data-review-id': r.id, class: 'card' },
+      el('strong', { testid: 'review-author' }, r.author), ' ',
+      el('span', { testid: 'review-rating' }, `${r.rating}/5`),
+      el('p', { testid: 'review-comment' }, r.comment))),
+    user ? el('div', { testid: 'review-form' }, rating, comment, el('button', {
+      testid: 'review-submit', onclick: async () => {
+        try {
+          await api('POST', `/api/products/${productId}/reviews`, { rating: Number(rating.value), comment: comment.value });
+          await renderReviews(productId, container);
+        } catch (failure) {
+          error.replaceChildren(el('p', { testid: 'review-error', class: 'error' }, failure.message));
+        }
+      },
+    }, 'Submit review'), error) : null,
   );
 }
 

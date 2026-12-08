@@ -1,6 +1,7 @@
 // One test per documented response in openapi.json: a request that should produce it, then the status, the
 // Content-Type and the body are checked against the contract.
 import assert from 'node:assert/strict';
+import { readdirSync } from 'node:fs';
 import { beforeEach, test } from 'node:test';
 import { ADMIN, ALICE, BOB, addToCart, call, checkout, login, reset } from '../lib/api.mjs';
 import { contractMismatches, documentedResponses } from '../lib/schema.mjs';
@@ -119,6 +120,12 @@ const scenarios = {
   'PATCH /api/admin/products/{id} 403': async () => call('PATCH', '/api/admin/products/1', { token: await login(ALICE), body: { stock: 3 } }),
   'PATCH /api/admin/products/{id} 404': async () => call('PATCH', '/api/admin/products/999', { token: await login(ADMIN), body: { stock: 3 } }),
 };
+
+// A change request adds the scenarios of its new responses in contract/<name>.scenarios.mjs (default export: the same
+// kind of map as above).
+for (const file of readdirSync(new URL('.', import.meta.url)).filter(name => name.endsWith('.scenarios.mjs')).sort()) {
+  Object.assign(scenarios, (await import(new URL(file, import.meta.url))).default);
+}
 
 beforeEach(reset);
 

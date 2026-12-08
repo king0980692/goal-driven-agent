@@ -1,6 +1,6 @@
 // Checks a response against openapi.json: the status must be documented for the operation and the body must match its
 // schema. Covers the parts of JSON Schema that openapi.json uses: $ref, type, enum, required, properties,
-// additionalProperties: false, items, minItems, minimum, maximum, minLength, format: date-time.
+// additionalProperties: false, items, minItems, minimum, maximum, minLength, maxLength, nullable, format: date-time.
 import { readFileSync } from 'node:fs';
 
 const spec = JSON.parse(readFileSync(new URL('../../openapi.json', import.meta.url), 'utf8'));
@@ -22,6 +22,7 @@ export function mismatches(schema, value, path = 'body') {
   schema = resolve(schema);
   const problems = [];
   const type = typeOf(value);
+  if (value === null && schema.nullable) return [];
   if (schema.type && !(schema.type === type || (schema.type === 'number' && type === 'integer'))) {
     return [`${path}: expected ${schema.type}, got ${type === 'undefined' ? 'nothing' : type} ${JSON.stringify(value)?.slice(0, 60) ?? ''}`];
   }
@@ -29,6 +30,7 @@ export function mismatches(schema, value, path = 'body') {
   if (schema.minimum !== undefined && value < schema.minimum) problems.push(`${path}: ${value} is below ${schema.minimum}`);
   if (schema.maximum !== undefined && value > schema.maximum) problems.push(`${path}: ${value} is above ${schema.maximum}`);
   if (schema.minLength !== undefined && value.length < schema.minLength) problems.push(`${path}: shorter than ${schema.minLength}`);
+  if (schema.maxLength !== undefined && value.length > schema.maxLength) problems.push(`${path}: longer than ${schema.maxLength}`);
   if (schema.format === 'date-time' && (!/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(value) || Number.isNaN(Date.parse(value)))) {
     problems.push(`${path}: ${JSON.stringify(value)} is not an ISO 8601 date-time`);
   }

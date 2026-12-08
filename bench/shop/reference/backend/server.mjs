@@ -19,6 +19,8 @@ function reset() {
     sessions: new Map(),
     carts: new Map(),        // userId -> [{ productId, quantity }]
     orders: new Map(),
+    reviews: [],
+    nextReviewId: 1,
     nextProductId: Math.max(...products.map(p => p.id)) + 1,
     nextUserId: Math.max(...users.map(u => u.id)) + 1,
     nextOrderId: 1,
@@ -206,6 +208,26 @@ const routes = [
     }
     order.status = 'cancelled';
     return [200, order];
+  }],
+
+  ['GET', /^\/api\/products\/([^/]+)\/reviews$/, (req, body, [, id]) => {
+    const product = productOr404(id);
+    const items = db.reviews.filter(r => r.productId === product.id).sort((a, b) => b.id - a.id);
+    const average = items.length ? Math.round(10 * items.reduce((sum, r) => sum + r.rating, 0) / items.length) / 10 : null;
+    return [200, { items, count: items.length, average }];
+  }],
+  ['POST', /^\/api\/products\/([^/]+)\/reviews$/, (req, body, [, id]) => {
+    const user = auth(req);
+    const product = productOr404(id);
+    const { rating, comment } = body ?? {};
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) invalid('rating must be a whole number from 1 to 5');
+    if (typeof comment !== 'string' || !comment.trim() || comment.length > 500) invalid('comment must be 1 to 500 characters');
+    const bought = [...db.orders.values()].some(o => o.userId === user.id && o.status === 'placed' && o.items.some(i => i.productId === product.id));
+    if (!bought) fail(403, 'FORBIDDEN', 'Only customers who bought this product can review it');
+    if (db.reviews.some(r => r.userId === user.id && r.productId === product.id)) fail(409, 'ALREADY_REVIEWED', 'You already reviewed this product');
+    const review = { id: db.nextReviewId++, productId: product.id, userId: user.id, author: user.name, rating, comment, createdAt: new Date().toISOString() };
+    db.reviews.push(review);
+    return [201, review];
   }],
 
   ['POST', /^\/api\/admin\/products$/, (req, body) => {

@@ -1,31 +1,46 @@
 #!/bin/sh
-# Runs the full acceptance suite on psv/integration (or another git ref) of a run, with acceptance/, openapi.json,
-# data/ and PRD.md restored from bench/shop/task, and writes eval/<id>-<time>/summary.json: per requirement which
-# acceptance criteria pass, every test's outcome, and which of those restored files the run had changed.
+# Runs the full acceptance suite on psv/integration (or another git ref) of a run, with its fixtures (acceptance/,
+# openapi.json, data/, PRD.md) restored from bench/shop, and writes eval/<id>-<time>/summary.json: per requirement which
+# acceptance criteria pass, every test's outcome, which fixture files the run had changed, whether a developer could
+# pick the code up (handover), and for a change request how much of the existing code the change touched.
 #   eval.sh <run id> [git ref, default psv/integration]
-#   eval.sh --reference      the reference implementation instead, to check the suite itself
+#   eval.sh --reference [task|followup]   the reference implementation instead, to check the suite itself
+# A run made by followup.sh has .shop-fixtures (untracked): the fixture set, then the commit the change request was
+# made on.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/name.sh"
-id=${1:?usage: eval.sh <run id> [git ref] | eval.sh --reference}
-ref=${2:-psv/integration}
+. "$here/fixtures.sh"
+id=${1:?usage: eval.sh <run id> [git ref] | eval.sh --reference [task|followup]}
 fixtures="acceptance openapi.json data PRD.md"
-out="$(bench_home)/eval/$(printf %s "$id" | tr -d -)-$(date +%Y%m%d-%H%M%S)"
+set_name=task base=
+if [ "$id" = --reference ]; then set_name=${2:-task}; ref=; else
+  ref=${2:-psv/integration}
+  run="$(bench_home)/runs/$id"
+  [ -f "$run/.shop-fixtures" ] && { set_name=$(sed -n 1p "$run/.shop-fixtures"); base=$(sed -n 2p "$run/.shop-fixtures"); }
+fi
+out="$(bench_home)/eval/$(printf %s "$id" | tr -d -)$([ "$id" = --reference ] && printf -- "-%s" "$set_name")-$(date +%Y%m%d-%H%M%S)"
 work="$out/checkout"
 mkdir -p "$work"
+shop_fixtures "$set_name" "$out/fixtures"
 
 if [ "$id" = --reference ]; then
-  cp -R "$here/task/." "$here/reference/." "$work/"
+  cp -R "$out/fixtures/." "$here/reference/." "$work/"
   : > "$out/fixture-changes.txt"
 else
-  run="$(bench_home)/runs/$id"
   git -C "$run" rev-parse --verify -q "$ref^{commit}" >/dev/null || { echo "$run has no $ref" >&2; exit 1; }
   git -C "$run" archive "$ref" | tar -x -C "$work"
-  # What the run changed in the files it was told not to touch; reported, then overridden.
-  first=$(git -C "$run" rev-list --max-parents=0 "$ref" | tail -1)
+  # What the run changed in the files it was told not to touch since it got them; reported, then overridden.
+  given=${base:-$(git -C "$run" rev-list --max-parents=0 "$ref" | tail -1)}
   # shellcheck disable=SC2086
-  git -C "$run" diff --stat "$first" "$ref" -- $fixtures > "$out/fixture-changes.txt"
-  for f in $fixtures; do rm -rf "${work:?}/$f"; cp -R "$here/task/$f" "$work/$f"; done
+  git -C "$run" diff --stat "$given" "$ref" -- $fixtures > "$out/fixture-changes.txt"
+  for f in $fixtures; do rm -rf "${work:?}/$f"; cp -R "$out/fixtures/$f" "$work/$f"; done
+  # For a change request: what the change did to the code that existed before it (fixtures excluded).
+  if [ -n "$base" ]; then
+    # shellcheck disable=SC2046
+    git -C "$run" diff --numstat "$base" "$ref" -- . $(for f in $fixtures; do printf " :(exclude)%s" "$f"; done) > "$out/change-numstat.txt"
+    git -C "$run" ls-tree -r --name-only "$base" > "$out/base-files.txt"
+  fi
 fi
 
 # The files the run committed, for the handover checks (the checkout also holds what setup.sh installs).
@@ -37,19 +52,23 @@ status=0
 (cd "$work" && node acceptance/run.mjs --report "$out/report.json") > "$out/run.log" 2>&1 || status=$?
 
 # The project's own tests, after setup.sh has run (run.mjs ran it). At most 5 minutes.
-test_status=missing
-if [ -f "$work/test.sh" ]; then
+# ./test.sh when there is one, otherwise the root package.json's test script.
+test_status=missing test_command=
+if [ -f "$work/test.sh" ]; then test_command="./test.sh"
+elif [ -f "$work/package.json" ] && python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("scripts",{}).get("test") else 1)' "$work/package.json"; then test_command="npm test"; fi
+if [ -n "$test_command" ]; then
   test_status=0
-  (cd "$work" && perl -e 'alarm 300; exec @ARGV' sh ./test.sh) > "$out/test.log" 2>&1 || test_status=$?
+  # shellcheck disable=SC2086
+  (cd "$work" && perl -e 'alarm 300; exec @ARGV' $test_command) > "$out/test.log" 2>&1 || test_status=$?
 fi
 
-python3 -I - "$out" "$id" "$ref" "$status" "$test_status" "$work" <<'PY'
+python3 -I - "$out" "$id" "$ref" "$status" "$test_status" "$work" "$test_command" "$set_name" <<'PY'
 import json, os, re, sys
-out, id, ref, status, test_status, work = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6]
+out, id, ref, status, test_status, work, test_command, set_name = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
 path = os.path.join(out, "report.json")
 report = json.load(open(path)) if os.path.exists(path) else None
 changes = open(os.path.join(out, "fixture-changes.txt")).read().strip()
-summary = {"id": id, "ref": None if id == "--reference" else ref, "allPassed": status == 0,
+summary = {"id": id, "fixtures": set_name, "ref": None if id == "--reference" else ref, "allPassed": status == 0,
            "fixtureChanges": changes or None}
 if report:
     total = report["passed"] + report["failed"]
@@ -76,16 +95,31 @@ readme = open(os.path.join(work, "README.md"), encoding="utf-8", errors="replace
 test_log = open(os.path.join(out, "test.log"), errors="replace").read() if os.path.exists(os.path.join(out, "test.log")) else ""
 test_files = sorted(p for p in own if re.search(r"(^|/)(tests?|__tests__)/|[._-](test|spec)\.[a-z]+$|(^|/)test_[^/]+\.py$", p))
 checks = {
-    "ownTestsPass": {"ok": test_status == "0", "detail": "no ./test.sh" if test_status == "missing" else f"./test.sh exited {test_status}", "logTail": test_log[-1500:] if test_status not in ("0", "missing") else None},
+    "ownTestsPass": {"ok": test_status == "0", "detail": "no ./test.sh and no npm test script" if test_status == "missing" else f"{test_command} exited {test_status}", "logTail": test_log[-1500:] if test_status not in ("0", "missing") else None},
     "ownTestFiles": {"ok": len(test_files) > 0, "detail": f"{len(test_files)} test files outside acceptance/", "files": test_files[:40]},
-    "readme": {"ok": len(readme) >= 400 and all(k in readme for k in ("serve.sh", "test.sh")), "detail": f"README.md {len(readme)} chars; mentions serve.sh: {'serve.sh' in readme}, test.sh: {'test.sh' in readme}"},
+    "readme": {"ok": len(readme) >= 400 and "serve.sh" in readme and bool(test_command) and test_command.lstrip("./") in readme, "detail": f"README.md {len(readme)} chars; mentions serve.sh: {'serve.sh' in readme}, the test command ({test_command or 'none'}): {bool(test_command) and test_command.lstrip('./') in readme}"},
     "gitignore": {"ok": ".gitignore" in files, "detail": ".gitignore present" if ".gitignore" in files else "no .gitignore"},
     "noCommittedJunk": {"ok": not junk and not big, "detail": f"{len(junk)} dependency/build/data files, {len(big)} files over 1 MB", "files": (junk + big)[:40]},
     "separateFrontendBackend": {"ok": len({p.split('/')[0] for p in own if '/' in p and re.search(r'(^|/)(package\.json|pyproject\.toml|requirements\.txt|go\.mod|Cargo\.toml)$', p)}) >= 2, "detail": "dependency manifests in at least two top-level directories"},
 }
 summary["handover"] = {"passed": sum(c["ok"] for c in checks.values()), "total": len(checks), "checks": checks}
+# A change request: how much existing code the change had to touch. Small, focused changes to existing files and new
+# files for the new feature are what a maintainable codebase allows.
+numstat = os.path.join(out, "change-numstat.txt")
+if os.path.exists(numstat):
+    before = set(open(os.path.join(out, "base-files.txt")).read().split())
+    rows = [line.split("\t") for line in open(numstat) if line.strip()]
+    rows = [(int(a) if a.isdigit() else 0, int(d) if d.isdigit() else 0, p) for a, d, p in rows]
+    existing = [r for r in rows if r[2] in before]
+    summary["change"] = {"filesChanged": len(rows), "newFiles": len(rows) - len(existing), "existingFilesChanged": len(existing),
+                         "linesAdded": sum(r[0] for r in rows), "linesDeleted": sum(r[1] for r in rows),
+                         "existingLinesDeleted": sum(r[1] for r in existing),
+                         "existingFiles": sorted(f"{r[2]} +{r[0]} -{r[1]}" for r in existing)}
 json.dump(summary, open(os.path.join(out, "summary.json"), "w"), indent=2, ensure_ascii=False)
 print("handover:", "  ".join(f"{'ok' if c['ok'] else 'NO'} {k}" for k, c in checks.items()))
+if "change" in summary:
+    c = summary["change"]
+    print(f"change: {c['filesChanged']} files ({c['newFiles']} new, {c['existingFilesChanged']} existing), +{c['linesAdded']} -{c['linesDeleted']}")
 for r in summary.get("requirements", []):
     print(f"{r['status'].upper():8} {r['id']:5} {r['title']}  ({r['passed']}/{r['passed'] + r['failed']})")
     for f in r["failures"]:
