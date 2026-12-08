@@ -77,6 +77,12 @@ export function normalizeObjective(objective) {
     protocol: given(objective.protocol) ? oneLine(String(objective.protocol), 'The objective\'s protocol', 200) : 'v1',
     minImprovement: given(objective.minImprovement) ? amount(objective.minImprovement, 'minImprovement') : 0,
     ...(given(objective.regressionTolerance) ? { regressionTolerance: amount(objective.regressionTolerance, 'regressionTolerance') } : {}),
+    // The committed file the project hands over (a submission, a report). A merge that changes the score must change it too.
+    ...(given(objective.deliverable) ? { deliverable: (() => {
+      const path = oneLine(String(objective.deliverable), 'The objective\'s deliverable', 200);
+      requireThat(!path.startsWith('/') && !path.split('/').includes('..'), 'INVALID_PLAN', 'The objective\'s deliverable must be a path inside the repository');
+      return path;
+    })() } : {}),
   };
 }
 
@@ -114,7 +120,7 @@ const FIELD_NAMES = { status: '狀態', kind: '類型', result: '結果', depend
 const FIELD_KEYS = Object.fromEntries(Object.entries(FIELD_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 const STATUS_KEYS = Object.fromEntries(Object.entries(STATUS_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 const SECTIONS = { goal: '(?:Goal|目標)', spec: '(?:Spec|規格)', objective: '(?:Objective|指標)', tasks: '(?:Tasks|任務)' };
-const OBJECTIVE_NAMES = { metric: '名稱', direction: '方向', command: '指令', protocol: '協定', minImprovement: '最小改善', regressionTolerance: '容許退步' };
+const OBJECTIVE_NAMES = { metric: '名稱', direction: '方向', command: '指令', protocol: '協定', minImprovement: '最小改善', regressionTolerance: '容許退步', deliverable: '成果' };
 const OBJECTIVE_KEYS = Object.fromEntries(Object.entries(OBJECTIVE_NAMES).flatMap(([key, name]) => [[key, key], [name, key]]));
 
 // Groups tasks into stages by dependency depth: stage 1 needs nothing, stage N waits only for earlier stages. Tasks of one
@@ -151,7 +157,7 @@ export function renderPlan({ goal, spec, tasks, objective, overview = [] }) {
   const lines = ['# 計畫', '', ...stageLines(tasks), ...(overview.length ? ['', ...overview.map(line => `> ${line}`)] : []), '', '## 目標', '', goal.trim(), '',
     ...(spec?.trim() ? ['## 規格', '', spec.trim(), ''] : []),
     ...(objective ? ['## 指標', '', ...Object.keys(OBJECTIVE_NAMES).filter(key => objective[key] !== undefined)
-      .map(key => `- ${OBJECTIVE_NAMES[key]}: ${key === 'command' ? `\`${objective[key]}\`` : objective[key]}`), ''] : []),
+      .map(key => `- ${OBJECTIVE_NAMES[key]}: ${['command', 'deliverable'].includes(key) ? `\`${objective[key]}\`` : objective[key]}`), ''] : []),
     '## 任務', ''];
   for (const task of tasks) {
     lines.push(`### ${task.id} — ${task.title}`, '', field('status', STATUS_NAMES[task.status ?? 'pending']));

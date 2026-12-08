@@ -448,6 +448,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         `- This task is an experiment: it is finished when you ran it as described and committed its evidence, whatever the result. Write ${evidencePath(row.id)} as one JSON object with: "hypothesis" (what was tried and expected), "evaluation_protocol" (data, split, seed, metric), "baseline_metrics" and "metrics" (objects of numbers you measured, on the same protocol), "outcome" ("positive", "negative" or "inconclusive"), "artifacts" (paths of large outputs${sharedPath ? ` under $PSV_SHARED/${row.id}/` : ''}), "reproduction_command" (one command that repeats the run) and "conclusion" (what was learned and what you would try next).`,
         '- A result worse than the baseline is a valid negative result: report it as measured and stop. Do not keep tuning to turn it positive, and do not change the evaluation to make it look better. The supervisor measures the result itself; your code is merged only if it earns it, and is otherwise kept on a branch with your evidence.',
       ] : []),
+      ...(state.objective?.deliverable ? [`- The project's score is measured with: ${state.objective.command}. If your change alters that score, regenerate ${state.objective.deliverable} with your code and commit it in the same branch, so the two always agree; a branch that changes the score but leaves that file as it was is refused.`] : []),
       ...(state.tasks.some(other => other.outcome) ? [`- Evidence of finished experiments is in experiments/<task id>.json. Code of an experiment that was not merged is on the branch ${CANDIDATES}/<task id>: git fetch -q origin ${CANDIDATES}/<task id> && git merge FETCH_HEAD (or read it with git show).`] : []),
       '- Run long commands such as training in the foreground and wait until they finish, however long they take. Never leave work running in the background or end your turn to wait for a notification: when you stop, your task is over, and whatever is not committed and pushed is lost.',
       ...(limitMinutes ? [`- You have ${limitMinutes} minutes, counted from now; then you are stopped. Plan for that: commit and push a first complete result that passes the acceptance command well inside the first half of the time, and only then improve it. Do not spend the time on broad searches (hyperparameter grids, many variants) the task does not ask for, and keep every long command well inside the time left. When less than a fifth of the time is left, stop improving: make sure the best result is committed and pushed.`] : []),
@@ -709,6 +710,13 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         if (score !== undefined && head && row.kind !== 'experiment' && allowed !== undefined && gainOf(score, head.score) < -allowed) {
           return { ok: false, reason: `${objective.metric} would go from ${head.score} to ${score}, a regression beyond the allowed ${allowed}; nothing was merged` };
         }
+        // Code that scores differently must come with the deliverable it produces. Otherwise the integration branch, and
+        // psv/best, would hold new code beside the old deliverable.
+        const merging = row.kind !== 'experiment' || earnsMerge(score, head);
+        if (objective.deliverable && score !== undefined && head && score !== head.score && merging
+            && (await git(['diff', '--quiet', base, merged, '--', objective.deliverable])).code === 0) {
+          return { ok: false, reason: `${objective.metric} changed from ${head.score} to ${score}, but ${objective.deliverable} is the same as on the integration branch: it was not regenerated with the new code. Regenerate it, commit it and push; nothing was merged` };
+        }
       }
       const sent = await sendShared(row, attempt);
       if (!sent.ok) return sent;
@@ -753,7 +761,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     const candidate = await gitOk(['rev-parse', ref], 'read the experiment branch');
     const objective = state.objective;
     const gain = score !== undefined && head ? gainOf(score, head.score) : undefined;
-    const integrated = gain !== undefined && gain > 0 && gain >= objective.minImprovement;
+    const integrated = earnsMerge(score, head);
     const outcome = gain === undefined ? evidence.outcome : integrated ? 'positive' : evidence.outcome === 'inconclusive' ? 'inconclusive' : 'negative';
     const inScratch = (...args) => command('git', ['-C', scratch, ...identity, ...args]);
     if (!integrated) await inScratch('reset', '-q', '--hard', base);
@@ -775,6 +783,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
 
   // Scores are comparable only under the objective's current protocol.
   const gainOf = (score, than) => state.objective.direction === 'minimize' ? than - score : score - than;
+  // An experiment's code is merged when the engine's score beats the integration branch's by the minimum improvement.
+  const earnsMerge = (score, head) => score !== undefined && Boolean(head) && gainOf(score, head.score) > 0 && gainOf(score, head.score) >= state.objective.minImprovement;
   const headScore = () => state.objective && state.head?.protocol === state.objective.protocol ? state.head : undefined;
   const bestScore = () => state.objective && state.best?.protocol === state.objective.protocol ? state.best : undefined;
 
@@ -969,6 +979,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     writePlan: ({ goal, spec, tasks, objective }) => exclusive(async () => {
       await adoptPlanFile();
       requireThat(!state.stopped, 'STOPPED', `The supervisor has stopped: ${state.stopped?.reason}`);
+      // Without a threshold above the measurement's own noise, chance differences are merged as improvements.
+      requireThat(objective === undefined || Number(objective?.minImprovement) > 0, 'INVALID_PLAN',
+        'The objective needs minImprovement greater than 0: the smallest gain that is more than noise for this measurement. For a rate measured on n held-out examples that is at least one standard error, sqrt(p*(1-p)/n) (0.0044 for 81% on 7800 rows), or the spread of the score over a few seeds; for an exactly repeatable measurement, its smallest meaningful step.');
       applyPlan(goal, tasks, { human: false, spec, objective });
       await journal({ type: 'plan_written', goal: state.goal, tasks: state.tasks.map(row => row.id), replans: state.counters.replans });
       await save();

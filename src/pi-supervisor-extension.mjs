@@ -29,9 +29,10 @@ export function supervisorTools(engine) {
           metric: { ...text, description: 'Name of the number, e.g. validation_accuracy or log_loss' },
           direction: { type: 'string', enum: ['maximize', 'minimize'] },
           protocol: { ...text, description: 'A short name for how the score is measured (data, split, seed, metric), e.g. cv5-seed0-v1. Scores are compared only under the same name: change it whenever the command would measure differently.' },
-          minImprovement: { type: 'number', description: 'How much better than the integration branch an experiment must score to be merged. Default 0: any improvement.' },
+          minImprovement: { type: 'number', description: 'Required, greater than 0. How much better than the integration branch an experiment must score to be merged: the smallest gain that is more than noise. For a rate (accuracy, error) measured on n held-out examples use at least one standard error, sqrt(p*(1-p)/n), e.g. 0.0044 for 81% on 7800 rows; for a loss or a timing, the spread you would expect between seeds or repeated runs. A smaller value merges chance differences that do not hold on unseen data.' },
+          deliverable: { ...text, description: 'Path of the committed file the project hands over, when there is one (e.g. submission/submission.csv). The engine then refuses any merge that changes the score but leaves this file unchanged, so the code and the file it produces always agree.' },
           regressionTolerance: { type: 'number', description: 'How much worse an ordinary task may make the score and still be merged. Leave out for no limit.' },
-        }, ['command', 'direction']), description: 'Only when the goal has one number to improve (a model\'s validation score, a benchmark time). Give it with the first plan; omit it later to keep it. Leave out when the goal has no such number.' },
+        }, ['command', 'direction', 'minImprovement']), description: 'Only when the goal has one number to improve (a model\'s validation score, a benchmark time). Give it with the first plan; omit it later to keep it. Leave out when the goal has no such number.' },
         tasks: { type: 'array', items: schema({
           id: { ...text, description: 'Short stable ID such as T1 or api-tests' },
           title: text,

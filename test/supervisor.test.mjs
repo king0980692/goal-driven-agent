@@ -24,6 +24,7 @@ case "$prompt" in *MODE_SLOW*) sleep 3 ;; esac
 case "$prompt" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_PARTIAL*) echo part > part.txt ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
 case "$prompt" in *MODE_EXP_NEG*) mkdir -p experiments; printf '{"hypothesis":"h","outcome":"negative","baseline_metrics":{"acc":0.8},"metrics":{"acc":0.7},"reproduction_command":"sh run.sh","conclusion":"worse than the baseline"}' > "experiments/$id.json" ;; esac
 case "$prompt" in *MODE_SCORE_*) printf '%s' "$prompt" | sed -n 's/.*MODE_SCORE_\\([0-9.]*\\).*/\\1/p' | head -1 > score.txt ;; esac
+case "$prompt" in *MODE_DELIVER*) cp score.txt out.txt ;; esac
 case "$prompt" in *MODE_NOSCORE*) rm -f score.txt ;; esac
 case "$prompt" in *MODE_EXP_BROKEN*) mkdir -p experiments; printf '{"outcome":"great"}' > "experiments/$id.json" ;; esac
 git add -A
@@ -321,6 +322,38 @@ test('the engine scores every merged result, merges experiments only when they i
   await engine.writePlan({ objective: { ...objective, protocol: 'p2' }, tasks: (await engine.status()).tasks.map(({ id, title, verify, depends, kind }) => ({ id, title, verify, depends, kind, description: 'kept' })) });
   assert.equal((await engine.status()).scores.note, 'no verified score yet under this protocol');
   assert.throws(() => normalizeObjective({ command: 'x', direction: 'up' }), /maximize or minimize/u);
+});
+
+test('the objective needs a real threshold, and a merge that changes the score must bring the regenerated deliverable', async t => {
+  const { open, repo } = fixture(t, { budgets: { maxAttempts: 1 } });
+  const engine = await open();
+  const objective = { command: 'cat score.txt', direction: 'maximize', deliverable: 'out.txt' };
+  const base = taskOf('base', { kind: 'baseline', description: 'Create base.txt MODE_SCORE_0.80 MODE_DELIVER' });
+  await assert.rejects(engine.writePlan({ goal: 'g', objective, tasks: [base] }), /minImprovement greater than 0/u);
+  await assert.rejects(engine.writePlan({ goal: 'g', objective: { ...objective, minImprovement: 0 }, tasks: [base] }), /minImprovement greater than 0/u);
+  assert.throws(() => normalizeObjective({ ...objective, deliverable: '../out.txt' }), /inside the repository/u);
+  await engine.writePlan({ goal: 'g', objective: { ...objective, minImprovement: 0.01 }, tasks: [base,
+    taskOf('stale', { kind: 'experiment', depends: ['base'], description: 'Create stale.txt MODE_EXP_NEG MODE_SCORE_0.90' }),
+    taskOf('noise', { kind: 'experiment', depends: ['base'], description: 'Create noise.txt MODE_EXP_NEG MODE_SCORE_0.805' })] });
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /- 最小改善: 0\.01\n- 成果: `out\.txt`/u);
+  assert.equal(parsePlan(readFileSync(join(repo, 'plan.md'), 'utf8')).objective.deliverable, 'out.txt');
+  await engine.dispatch();
+  await engine.collect({ waitSeconds: 30 });
+  const { dispatched } = await engine.dispatch();
+  assert.equal(dispatched.length, 2);
+  let settled = [];
+  while (settled.length < 2) settled = [...settled, ...(await engine.collect({ waitSeconds: 30 })).settled];
+  const of = id => settled.find(row => row.taskId === id);
+  assert.match(of('stale').reason, /changed from 0\.8 to 0\.9, but out\.txt is the same as on the integration branch/u);
+  assert.deepEqual([of('noise').outcome, of('noise').experiment, of('noise').integrated], ['done', 'negative', false], 'a gain inside the threshold is not merged, and needs no new deliverable');
+  assert.equal(git(repo, 'show', `${INTEGRATION}:out.txt`), '0.80');
+
+  const planned = (await engine.status()).tasks.map(({ id, title, verify, depends, kind }) => ({ id, title, verify, depends, kind, description: 'kept' }));
+  await engine.writePlan({ tasks: [...planned.filter(row => row.id !== 'stale'), taskOf('fresh', { kind: 'experiment', depends: ['base'], description: 'Create fresh.txt MODE_EXP_NEG MODE_SCORE_0.90 MODE_DELIVER' })] });
+  await engine.dispatch({ taskId: 'fresh' });
+  const fresh = (await engine.collect({ waitSeconds: 30 })).settled[0];
+  assert.deepEqual([fresh.experiment, fresh.integrated], ['positive', true]);
+  assert.deepEqual([git(repo, 'show', `${BEST}:score.txt`), git(repo, 'show', `${BEST}:out.txt`)], ['0.90', '0.90'], 'the best commit holds the deliverable its code produces');
 });
 
 test('work in flight survives a supervisor restart', async t => {
