@@ -96,6 +96,9 @@ export const STARTUP_SCREENS = Object.freeze([
     fail: 'has reached its usage limit', forMinutes: 60 },
 ]);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// How long the engine runs a task's acceptance command on the integration branch, before the task starts, to see that it
+// does not already pass.
+const PRECHECK_SECONDS = 120;
 
 // The score on the last line of the objective's command: the line itself as a number, or the one number on a labelled
 // line such as "OOF accuracy: 0.81452". A line with several numbers ("fold 5: 0.81") or a percentage is ambiguous, so
@@ -609,17 +612,37 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   }
 
   // Runs the acceptance command in the local scratch checkout. A check that starts a server gets a port nobody else uses.
-  async function checkHere(row, attempt, scratch, line = row.verify) {
+  async function checkHere(row, attempt, scratch, line = row.verify, timeoutMs = budgets.verifyMinutes * 60_000) {
     const port = await new Promise(resolve => {
       const probe = createServer().listen(0, '127.0.0.1', () => { const { port: free } = probe.address(); probe.close(() => resolve(free)); });
     });
-    return command('/bin/sh', ['-c', line], { cwd: scratch, timeoutMs: budgets.verifyMinutes * 60_000,
+    return command('/bin/sh', ['-c', line], { cwd: scratch, timeoutMs,
       env: { ...process.env, PSV_PORT: String(port), PORT: String(port), ...(attempt.shared ? { PSV_SHARED: attempt.shared } : {}) } });
   }
 
   // Runs the acceptance command on the machine the worker used, which by construction has what the task needs (a GPU,
   // Linux, a tool). The merged commit travels there through the machine's repository copy; the worker's own checkout
   // is not used. The command's exit code decides, as it does locally.
+  // An acceptance command that already passes on the integration branch checks nothing the task adds: a worker could
+  // do nothing and be accepted. It is run here, on the integration branch as it stands, before the task's first worker
+  // starts (for at most PRECHECK_SECONDS; a slower or failing command is fine). Experiments, whose evidence cannot exist
+  // yet, and refactors, which are meant to change nothing visible, are not checked. Returns the command's output when
+  // it passes.
+  async function passesAlready(row) {
+    if (['experiment', 'refactor'].includes(row.kind)) return undefined;
+    const key = hash(row.verify);
+    if (row.precheck === key) return undefined;
+    const here = join(directory, 'verify', `${row.id}-before`);
+    await git(['worktree', 'remove', '--force', here]);
+    await rm(here, { recursive: true, force: true });
+    await gitOk(['worktree', 'add', '-q', '--detach', here, `refs/heads/${INTEGRATION}`], 'create a checkout of the integration branch');
+    let run;
+    try { run = await checkHere(row, {}, here, row.verify, PRECHECK_SECONDS * 1000); } finally { await git(['worktree', 'remove', '--force', here]); }
+    if (run.code === 0 && !run.timedOut) return run.stdout + run.stderr;
+    row.precheck = key;
+    return undefined;
+  }
+
   async function checkOn(row, attempt, merged, line = row.verify) {
     const machine = (await findMachines({ hc, now })).find(candidate => candidate.name === attempt.machine);
     if (!machine) return { code: 1, stdout: '', stderr: `${attempt.machine} is no longer in hc` };
@@ -1147,6 +1170,15 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       for (const row of rows) {
         checkBudgets();
         if (state.stopped) { skipped.push({ taskId: row.id, reason: state.stopped.reason }); continue; }
+        const already = await passesAlready(row);
+        if (already !== undefined) {
+          const reason = `its acceptance command already passes on ${INTEGRATION}, before any work, so it checks nothing this task adds and a worker that did nothing would be accepted. `
+            + 'Rewrite it with plan_write so it runs the tests or checks this task itself owns (not only those of the tasks it depends on), or mark the task kind refactor if it is meant to change nothing visible.';
+          row.note = `not dispatched: ${reason}`;
+          await journal({ type: 'verify_passes_already', taskId: row.id, output: tail(already, 400) });
+          skipped.push({ taskId: row.id, reason });
+          continue;
+        }
         // The task's tier picks the agent. When no machine can run that tier's agent (not installed, not signed in, out of
         // quota), the task goes up to the next tier rather than wait. An agent named by the task or the caller is kept.
         const fixed = row.agent ?? agent;

@@ -651,6 +651,28 @@ test('on a project that already has passing tests, the first merge cannot break 
   assert.match(first.reason, /now failing: old\.txt/u);
 });
 
+test('a task whose acceptance command already passes before any work is not dispatched, unless it is a refactor', async t => {
+  const { open, hc } = fixture(t);
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('dep'), taskOf('ui', { depends: ['dep'], verify: 'test -f dep.txt' })] });
+  await engine.dispatch();
+  await engine.collect({ waitSeconds: 30 });
+  const lazy = await engine.dispatch();
+  assert.deepEqual(lazy.dispatched, []);
+  assert.match(lazy.skipped[0].reason, /already passes on psv\/integration, before any work/u);
+  assert.match(lazy.tasks.find(row => row.id === 'ui').note, /not dispatched/u);
+  const started = hc.started.length;
+  // Fixed: it now checks what the task owns.
+  await engine.writePlan({ tasks: [taskOf('dep'), taskOf('ui', { depends: ['dep'], verify: 'test -f dep.txt && test -f ui.txt' })] });
+  assert.equal((await engine.dispatch()).dispatched.length, 1);
+  assert.equal(hc.started.length, started + 1);
+  await engine.collect({ waitSeconds: 30 });
+  // A refactor may pass before it starts.
+  await engine.writePlan({ tasks: [taskOf('dep'), taskOf('ui'), taskOf('tidy', { kind: 'refactor', depends: ['ui'], verify: 'test -f ui.txt' })] });
+  assert.equal((await engine.dispatch()).dispatched[0].taskId, 'tidy');
+  await engine.collect({ waitSeconds: 30 });
+});
+
 test('machine probes become tags', () => {
   const probe = parseProbe('os=darwin\narch=arm64\ncpus=10\nmem_gb=32\ngpu=\nagents= claude pi\ngit=yes\n');
   assert.deepEqual(probe, { os: 'macos', arch: 'aarch64', cpus: 10, memGb: 32, gpu: '', agents: ['claude', 'pi'], git: true, tools: [], path: '' });
