@@ -207,6 +207,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   const journal = entry => appendFile(join(directory, 'journal.jsonl'), JSON.stringify({ at: now(), ...entry }) + '\n');
 
   async function save() {
+    // plan.md may have been edited by hand since the engine last wrote it, e.g. while collect waited on workers: take the
+    // edit in first, so writing the engine's view does not wipe it out.
+    await takeHandEdits();
     const text = renderPlan(state);
     state.planDigest = hash(text);
     await writeFile(statePath + '.tmp', JSON.stringify(state, null, 2));
@@ -303,11 +306,14 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     }
   }
 
-  // Picks up a plan.md that already existed, or one edited by hand since the engine last wrote it.
-  async function adoptPlanFile() {
+  // Takes a plan.md that already existed, or one edited by hand since the engine last wrote it, into the state without
+  // writing anything back. Returns 'adopted', 'rejected' (saved aside as plan.md.rejected) or undefined when unchanged.
+  async function takeHandEdits() {
     let text;
-    try { text = await readFile(planPath, 'utf8'); } catch { return; }
-    if (hash(text) === state.planDigest) return;
+    try { text = await readFile(planPath, 'utf8'); } catch { return undefined; }
+    if (hash(text) === state.planDigest) return undefined;
+    // Handled once: the save that follows must not take the same text again.
+    state.planDigest = hash(text);
     try {
       const parsed = parsePlan(text);
       requireThat(parsed.tasks.length, 'INVALID_PLAN', 'plan.md has no tasks');
@@ -319,12 +325,17 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       }
       warning = undefined;
       await journal({ type: 'plan_adopted', tasks: state.tasks.length });
-      await save();
+      return 'adopted';
     } catch (error) {
       await writeFile(planPath + '.rejected', text);
       warning = `plan.md was edited but could not be read (${error.message}). Your version is saved as plan.md.rejected.`;
-      if (state.goal) await save();
+      return 'rejected';
     }
+  }
+
+  async function adoptPlanFile() {
+    const taken = await takeHandEdits();
+    if (taken === 'adopted' || (taken === 'rejected' && state.goal)) await save();
   }
 
   async function ensureIntegration() {

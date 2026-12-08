@@ -180,6 +180,20 @@ test('the dispatch budget stops new workers', async t => {
   await assert.rejects(engine.dispatch(), { code: 'STOPPED' });
 });
 
+test('a hand edit made while collect waits on a worker is taken in, not overwritten', async t => {
+  const { repo, open } = fixture(t);
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_SLOW' })] });
+  await engine.dispatch();
+  const collecting = engine.collect({ waitSeconds: 30 });
+  await new Promise(resolve => setTimeout(resolve, 500));
+  writeFileSync(join(repo, 'plan.md'), readFileSync(join(repo, 'plan.md'), 'utf8') +
+    '\n### T2 — Added by hand\n\n- 驗收: `test -f T2.txt`\n\nCreate T2.txt\n');
+  await collecting;
+  assert.match(readFileSync(join(repo, 'plan.md'), 'utf8'), /### T2 — Added by hand/u);
+  assert.deepEqual((await engine.status()).tasks.map(row => [row.id, row.status]), [['T1', 'done'], ['T2', 'pending']]);
+});
+
 test('work in flight survives a supervisor restart', async t => {
   const { repo, open } = fixture(t);
   await (await open()).writePlan({ goal: 'g', tasks: [taskOf('T1')] });
