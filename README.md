@@ -25,7 +25,7 @@ pi-supervisor reset            # 清除這個資料夾的目標、plan.md 與所
 4. Supervisor 把分支合併到乾淨的 checkout,並在該任務所派往的機器上執行驗收指令(因此能用到任務 `needs` 的工具,如 GPU 或 Linux;遠端驗收單次上限 9 分鐘)。通過才推進 `psv/integration`;Worker 的自述不算數。你自己的分支不會被更動。
 5. 失敗的任務自動重派,用完次數後由 Supervisor 改寫計畫。達到預算上限即停止,以 `/supervisor-resume` 解除。
 
-Worker 執行期間 Supervisor 不會反覆呼叫模型輪詢:它結束這一輪後閒置,由 extension 透過 `hc wait` 盯著所有機器上的 Worker,直到有 Worker 停下、卡在問題太久或超過時間上限,才送一則訊息喚醒它去驗收。在 Supervisor 按 Esc 中斷這一輪就等於暫停:它不會被喚醒,直到你再輸入。
+Worker 執行期間 Supervisor 不會反覆呼叫模型輪詢:它結束這一輪後閒置,由 extension 透過 `hc wait` 盯著所有機器上的 Worker,直到有 Worker 停下、卡在問題太久或超過時間上限,才送一則訊息喚醒它去驗收。等待期間它在 hc 與 herdr 上回報為 working,訊息是「等待 N 個 Worker:…(完成數/總數)」,不會顯示成閒置。在 Supervisor 按 Esc 中斷這一輪就等於暫停:它不會被喚醒,直到你再輸入。
 
 ### 先有 baseline,再逐步改進
 

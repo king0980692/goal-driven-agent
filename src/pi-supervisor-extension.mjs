@@ -103,6 +103,20 @@ export function nextNudge(status, memory) {
   return 'The goal is not complete. Call plan_read and continue.';
 }
 
+// A program status report (OSC 7501), which hc and herdr show for the terminal. Pi reports `done` when a run ends, but a
+// Supervisor that ended its turn to wait for workers is not done: it reports `working` with what it waits for and how far
+// the plan is, so the dashboard does not show a run in progress as idle.
+export function statusReport(state, message, progress) {
+  const pairs = [`state=${state}`, 'app=pi', `msg=${Buffer.from(message.replace(/\p{Cc}/gu, ' ')).toString('base64')}`,
+    ...(Number.isInteger(progress) ? [`progress=${Math.min(100, Math.max(0, progress))}`] : [])];
+  return `\x1b]7501;${pairs.join(':')}\x1b\\`;
+}
+export function waitingReport(status) {
+  const done = status.tasks.filter(row => row.status === 'done').length;
+  return statusReport('working', `等待 ${status.running.length} 個 Worker：${status.running.map(row => row.taskId).join('、')}（${done}/${status.tasks.length} 完成）`,
+    Math.floor(done * 100 / status.tasks.length));
+}
+
 export default async function (pi) {
   const repo = process.env.PI_SUPERVISOR_REPO;
   if (!repo) throw new Error('pi-supervisor extension needs PI_SUPERVISOR_REPO; start it with the pi-supervisor command');
@@ -136,6 +150,8 @@ export default async function (pi) {
   // with a message when collect has something to settle. A run started for any reason (the operator typing, plan-view's
   // note, this wake-up) calls the watch off; an aborted run (Esc, the operator pausing) starts none.
   let watching;
+  let reported = false;
+  const report = text => { if (process.stdout.isTTY && process.env.PI_PROGRAM_STATUS !== '0') process.stdout.write(text); };
   const stopWatching = () => { watching?.abort(); watching = undefined; };
   const WAKE = {
     ended: 'A worker has stopped. Call collect and act on the results.',
@@ -150,7 +166,13 @@ export default async function (pi) {
     try {
       const status = await engine.status();
       if (!status.goal || status.complete || status.stopped || !status.running.length) result = { reason: 'idle' };
-      else result = await engine.watch({ signal: controller.signal });
+      else {
+        // Said again shortly after, in case Pi's own `done` for the run that just ended comes later than this.
+        report(waitingReport(status));
+        const again = setTimeout(() => { if (watching === controller) report(waitingReport(status)); }, 1500);
+        reported = true;
+        try { result = await engine.watch({ signal: controller.signal }); } finally { clearTimeout(again); }
+      }
       // The stop at the hard limit does not wait for the model: the engine carries it out here.
       if (result.reason === 'expired' && !controller.signal.aborted) await engine.collect({ waitSeconds: 1 });
     } catch (error) {
@@ -160,7 +182,12 @@ export default async function (pi) {
     }
     if (watching !== controller || controller.signal.aborted) return;
     watching = undefined;
-    if (result.reason === 'idle' || result.reason === 'aborted') return;
+    if (result.reason === 'idle' || result.reason === 'aborted') {
+      // Nothing is left to wait for and no run follows: take the waiting status back.
+      if (reported) report(statusReport('done', 'pi-supervisor'));
+      reported = false;
+      return;
+    }
     const content = WAKE[result.reason] ?? `Could not watch the workers (${result.message}). Call collect.`;
     pi.sendMessage({ customType: 'pi-supervisor', content, display: true }, { triggerTurn: true, deliverAs: 'followUp' });
   }

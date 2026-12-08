@@ -8,7 +8,7 @@ import { createHc, LOCAL } from '../src/hc.mjs';
 import { parseProbe } from '../src/machines.mjs';
 import { normalizeObjective, parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
 import { createWorkspaces } from '../src/herdr-workspace.mjs';
-import { nextNudge } from '../src/pi-supervisor-extension.mjs';
+import { nextNudge, waitingReport } from '../src/pi-supervisor-extension.mjs';
 import { BEST, createEngine, projectKeyOf, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
@@ -528,6 +528,13 @@ test('watch wakes when a worker exits, well before its time limit', async t => {
   const waiting = engine.watch({ signal: off.signal });
   setTimeout(() => off.abort(), 200);
   assert.deepEqual(await waiting, { reason: 'aborted' });
+});
+
+test('a Supervisor waiting for workers reports itself as working, with what it waits for', () => {
+  const text = waitingReport({ running: [{ taskId: 'a' }, { taskId: 'b' }], tasks: [{ status: 'done' }, { status: 'running' }, { status: 'running' }] });
+  const found = /^\x1b\]7501;state=working:app=pi:msg=([A-Za-z0-9+/=]+):progress=33\x1b\\$/u.exec(text);
+  assert.ok(found, JSON.stringify(text));
+  assert.equal(Buffer.from(found[1], 'base64').toString(), '等待 2 個 Worker：a、b（1/3 完成）');
 });
 
 test('machine probes become tags', () => {
