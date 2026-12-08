@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -97,6 +98,38 @@ test('only the launch receipt for the current hc program can be live', async t =
   const history = await readProjectView(f.configPath, { readIdentity: async () => { probes++; } });
   assert.equal(history.projects[0].workers[1].state, 'historical');
   assert.equal(probes, 0);
+});
+
+test('an older registry can query the exact remote Worker owner', async t => {
+  const f = await fixture(t);
+  const execution = { owner_core_id: 'owner-core', terminal_address: 't1b', holder_instance: 'holder', program_instance: 'program' };
+  f.state.attempts[1].execution = execution;
+  const hcPath = join(f.root, 'hc');
+  const stdout = Buffer.from(JSON.stringify({ ...execution, state: 'live', status: 'working' })).toString('base64');
+  await writeFile(hcPath, `#!/bin/sh
+printf '%s\\n' '${JSON.stringify({ error: { kind: 'unknown_method', message: 'unknown method' } })}' >&2
+exit 1
+`, { mode: 0o755 });
+  const socketPath = join(f.root, 'registry.sock');
+  const server = createServer(socket => {
+    socket.once('data', data => {
+      const request = JSON.parse(data.toString());
+      assert.equal(request.method, 'machine.exec');
+      assert.equal(request.params.on, 'owner-core');
+      assert.equal(request.params.argv.at(-1), 't1b');
+      socket.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { code: 0, stdout } }) + '\n');
+    });
+  });
+  await new Promise(resolve => server.listen(socketPath, resolve));
+  t.after(() => server.close());
+  await writeFile(f.statePath, JSON.stringify(f.state));
+  await writeFile(f.configPath, JSON.stringify({ ...f.config, hcPath }));
+  const reply = await run(process.execPath, [cli, 'project-view', '--config', f.configPath], {
+    env: { HC_SOCKET: socketPath },
+  });
+  const worker = JSON.parse(reply.stdout).projects[0].workers[1];
+  assert.equal(worker.liveStatus, 'working');
+  assert.deepEqual(worker.execution, execution);
 });
 
 test('projection revisions follow visible changes, and attempt IDs survive an atomic save', async t => {
