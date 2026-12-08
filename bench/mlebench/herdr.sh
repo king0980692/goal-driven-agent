@@ -34,10 +34,15 @@ herdr() {
   field=$1; shift
   herdr_raw "$@" | python3 -I -c 'import json,sys; r=json.load(sys.stdin)["result"]; print(eval(sys.argv[1]))' "$field"
 }
-# Starts a command in a pane here; herdr prints nothing when it succeeds.
-run_in() { herdr_raw pane run "$1" "$2" >/dev/null; }
-# A pane command: this machine's PATH, then the line, then a shell that stays.
-here_cmd() { printf 'export PATH=%s; %s; exec "${SHELL:-sh}"' "$(shq "$PATH")" "$1"; }
+# Starts a line in a pane here: this machine's PATH, then the line, then a shell that stays. The pane only types a
+# short command that runs a script under $home/panes holding all of it: a macOS terminal keeps at most 1024 characters
+# of a typed line, and PATH alone is often longer, which left the pane with a cut-off line that never ran.
+run_in() {
+  mkdir -p "$home/panes"
+  script="$home/panes/$2.sh"
+  printf 'export PATH=%s\n%s\nexec "${SHELL:-sh}"\n' "$(shq "$PATH")" "$3" > "$script"
+  herdr_raw pane run "$1" "sh $(shq "$script")" >/dev/null   # herdr prints nothing when it succeeds
+}
 
 for id in "$@"; do
   label=$(ws_label "$id")   # the workspace
@@ -63,10 +68,10 @@ for id in "$@"; do
   hc label "$name" herdr-native.hidden=1 >/dev/null
   root=$(herdr 'r["root_pane"]["pane_id"]' workspace create --label "$label" --no-focus)
   plan=$(herdr 'r["pane"]["pane_id"]' pane split "$root" --direction right --ratio 0.42)
-  run_in "$root" "$(here_cmd "hc attach $name")"
+  run_in "$root" "$name-supervisor" "hc attach $name"
   # The Rust viewer (click a task to open its tree); built here on first use, the shell one if that fails.
   viewer="$here/../plan-view/target/release/plan-view"
   [ -x "$viewer" ] || (cd "$here/../plan-view" && cargo build --release -q) >/dev/null 2>&1 || viewer="$here/../plan-view.sh"
-  run_in "$plan" "$(here_cmd "$(shq "$viewer") $(shq "$home/runs/$id/plan.md")")"
+  run_in "$plan" "$name-plan" "$(shq "$viewer") $(shq "$home/runs/$id/plan.md")"
   echo "$id: workspace $label on $self ($where)"
 done
