@@ -29,12 +29,18 @@ if [ "$id" = --reference ]; then
   : > "$out/fixture-changes.txt"
 else
   git -C "$run" rev-parse --verify -q "$ref^{commit}" >/dev/null || { echo "$run has no $ref" >&2; exit 1; }
-  git -C "$run" archive "$ref" | tar -x -C "$work"
+  # A clone, as the developers taking the code over would have it (the project's own tests may use git).
+  rmdir "$work" && git clone -q --no-hardlinks --no-checkout "$run" "$work" && git -C "$work" checkout -q --detach "$(git -C "$run" rev-parse "$ref^{commit}")"
+  git -C "$work" remote remove origin
   # What the run changed in the files it was told not to touch since it got them; reported, then overridden.
   given=${base:-$(git -C "$run" rev-list --max-parents=0 "$ref" | tail -1)}
   # shellcheck disable=SC2086
   git -C "$run" diff --stat "$given" "$ref" -- $fixtures > "$out/fixture-changes.txt"
   for f in $fixtures; do rm -rf "${work:?}/$f"; cp -R "$out/fixtures/$f" "$work/$f"; done
+  # Restored fixtures are committed so the checkout is clean, as a fresh clone would be.
+  if [ -n "$(git -C "$work" status --porcelain)" ]; then
+    git -C "$work" add -A && git -C "$work" -c user.name=eval -c user.email=eval@localhost commit -q -m "eval: restore the original fixtures"
+  fi
   # For a change request: what the change did to the code that existed before it (fixtures excluded).
   if [ -n "$base" ]; then
     # shellcheck disable=SC2046
