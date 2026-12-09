@@ -8,7 +8,7 @@ import { createHc, LOCAL } from '../src/hc.mjs';
 import { parseProbe } from '../src/machines.mjs';
 import { testResults, normalizeObjective, parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
 import { createWorkspaces } from '../src/herdr-workspace.mjs';
-import { nextNudge, waitingReport } from '../src/pi-supervisor-extension.mjs';
+import { nextNudge, retryDelayMinutes, runError, waitingReport } from '../src/pi-supervisor-extension.mjs';
 import { BEST, scoreOfLine, createEngine, projectKeyOf, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
@@ -720,6 +720,15 @@ test('a run still failing on the user\'s machine after maxHomeChecks checks comp
   const ended = await engine.collect({ waitSeconds: 1 });
   assert.deepEqual([ended.complete, ended.home], [true, undefined]);
   assert.match(ended.homeWarning, /1 test\(s\) that pass on the workers' machines still fail: starts/u);
+});
+
+test('a run that ended because the model could not be reached is told apart and retried with growing pauses, without end', () => {
+  const failed = { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'Connection error.: connect ECONNREFUSED 127.0.0.1:3427' };
+  assert.match(runError([{ role: 'user', content: 'go' }, failed]), /ECONNREFUSED/u);
+  assert.equal(runError([failed, { role: 'assistant', content: [], stopReason: 'stop' }]), undefined, 'a later answer means it recovered');
+  assert.equal(runError([{ role: 'assistant', stopReason: 'aborted' }]), undefined);
+  assert.equal(runError(undefined), undefined);
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 50].map(retryDelayMinutes), [1, 2, 5, 10, 15, 15, 15]);
 });
 
 test('machine probes become tags', () => {

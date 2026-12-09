@@ -49,6 +49,8 @@ Worker 的機器不一定和使用者的一樣。有回歸指令的 run,所有�
 
 Worker 到達時間上限時不會被直接砍掉。`collect` 會把它列在 `decisions`,附上 engine 驗證過的進度(分支上的 commit 數、是否已推送、距離上次 commit 多久)和 Worker 的畫面(未驗證),由 Supervisor 用 `decide` 決定:`extend` 延長(不超過起始上限的 `maxExtendFactor` 倍,預設 2,也不超過專案剩餘的時間預算)、`submit` 停下並驗收它已提交的內容、`stop` 停下並保留 commit 給下一次嘗試。`decisionMinutes`(預設 10 分鐘)內沒有決定,或到達硬上限,Worker 會被停下,已 commit 的內容仍會推送並驗收;這一步由 extension 執行,不需要模型回應。超時不再自動把下次的時間乘 1.5,也不再升 tier:要多給時間,由 Supervisor 在 `dispatch` 時用 `minutes` 指定。
 
+Supervisor 的模型呼叫失敗(端點連不上、供應商故障,Pi 自己的重試也用完)時,不算 Supervisor 決定停下:extension 不會立刻催它(那樣會連續失敗、用完催促次數後永遠閒置),而是 1、2、5、10 分鐘後叫醒它,之後每 15 分鐘再試,run 沒完成就一直試;期間 hc/herdr 顯示 working 與錯誤訊息。叫醒時會要它先 `collect` 再 `plan_read`,補上這段時間停下的 Worker。操作者自己輸入訊息會取消排定的重試。
+
 Worker 做到一半就結束自己那一輪(停在輸入框、分支還沒推上去)時,engine 會直接送訊息要它繼續做完並推送,不會叫醒 Supervisor 的模型,也不算一次失敗。最多提醒 `budgets.maxReminders`(預設 2)次,之後仍沒推送才照舊判為失敗並重派;journal 會記一筆 `reminded`。
 
 每次派工會在 Worker 所在機器的 herdr 以 git worktree 開啟該任務的 workspace,顯示該 Worker 的 terminal;同一專案的任務都歸在一個以專案命名的 workspace 底下,它本身的 pane 顯示該專案 `plan.md` 的執行狀況(各任務狀態、所在機器與 agent、預算用量),由 Supervisor 每次更新進度時寫到該機器的專案資料夾;最後一個任務結束時一併關閉。只在 Worker 所在的機器開啟,執行 Supervisor 的這台不會開。任務驗收後自動關閉。Worker 的 terminal 帶有 `herdr-native.hidden=1` 標籤,herdr 不會把它加進你原有的 workspace。該機器沒有執行中的 herdr 時略過,也可在 `config.json` 設 `"workspaces": false` 關閉。

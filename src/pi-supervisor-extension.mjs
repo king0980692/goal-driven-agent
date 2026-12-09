@@ -89,6 +89,17 @@ export function supervisorTools(engine) {
 const progressOf = status => JSON.stringify([status.tasks.map(row => [row.id, row.status, row.attemptsUsed]),
   status.running.length, (status.decisions ?? []).map(row => [row.taskId, row.attempt]), status.budgets.dispatchesUsed, status.budgets.replansUsed]);
 
+// The error that ended a run, when its last model call failed (the model's endpoint unreachable, a provider outage)
+// rather than the model choosing to stop. Pi has already retried the call itself by then.
+export function runError(messages) {
+  const last = [...(messages ?? [])].reverse().find(message => message?.role === 'assistant');
+  return last?.stopReason === 'error' ? String(last.errorMessage || 'the model call failed') : undefined;
+}
+// Minutes to wait before waking a Supervisor whose last run failed, by how many wake-ups have failed in a row. It keeps
+// trying at the last interval for as long as the run is unfinished: an unattended run must outlast an outage.
+export const RETRY_MINUTES = Object.freeze([1, 2, 5, 10, 15]);
+export const retryDelayMinutes = failures => RETRY_MINUTES[Math.min(Math.max(failures, 0), RETRY_MINUTES.length - 1)];
+
 // Decides whether a supervisor about to stop should be sent back to work, and with what instruction. While workers run
 // and nothing else is to be done it is let stop: the worker watch (below) wakes it when a worker stops.
 export function nextNudge(status, memory) {
@@ -196,13 +207,45 @@ export default async function (pi) {
     const content = WAKE[result.reason] ?? `Could not watch the workers (${result.message}). Call collect.`;
     pi.sendMessage({ customType: 'pi-supervisor', content, display: true }, { triggerTurn: true, deliverAs: 'followUp' });
   }
-  pi.on('agent_start', stopWatching);
-  pi.on('agent_settled', event => { if (!event.aborted) watchWorkers().catch(() => {}); });
+  // A run that ended because the model could not be reached is not the Supervisor deciding to stop: nudges sent into it
+  // fail the same way and would use up the nudging at once, leaving an unfinished run idle for good. Instead it is woken
+  // again after a growing pause (RETRY_MINUTES), without limit while the run is unfinished; nothing about the plan or
+  // the workers changes meanwhile, and the wake-up tells it to look at everything that happened.
+  let lastError;
+  let failures = 0;
+  let retry;
+  const cancelRetry = () => { if (retry) clearTimeout(retry); retry = undefined; };
+  async function retryLater() {
+    cancelRetry();
+    const status = await engine.status();
+    if (!status.goal || status.complete || status.stopped) return;
+    const minutes = retryDelayMinutes(failures);
+    failures++;
+    report(statusReport('working', `模型呼叫失敗（${lastError.slice(0, 120)}），${minutes} 分鐘後重試（第 ${failures} 次）`));
+    reported = true;
+    retry = setTimeout(() => {
+      retry = undefined;
+      pi.sendMessage({ customType: 'pi-supervisor', display: true,
+        content: `Your last turn failed because the model could not be reached (${lastError}); you were woken again after a pause. Workers may have stopped meanwhile: call collect, then plan_read, and carry on.` },
+      { triggerTurn: true, deliverAs: 'followUp' });
+    }, minutes * 60_000);
+    retry.unref?.();
+  }
+  pi.on('agent_end', event => { lastError = runError(event.messages); });
+  pi.on('agent_start', () => { stopWatching(); cancelRetry(); });
+  pi.on('agent_settled', event => {
+    if (event.aborted) return;
+    if (lastError) { retryLater().catch(() => {}); return; }
+    failures = 0;
+    watchWorkers().catch(() => {});
+  });
   // A Supervisor reopened without a message (pi-supervisor run again with no goal) still hears from its workers.
   pi.on('session_start', () => { watchWorkers().catch(() => {}); });
-  pi.on('session_shutdown', stopWatching);
+  pi.on('session_shutdown', () => { stopWatching(); cancelRetry(); });
 
   pi.on('agent_before_settle', async event => {
+    // A failed model call is retried after a pause (above), not at once.
+    if (lastError) return;
     const nudge = nextNudge(await engine.status(), memory);
     if (!nudge) return;
     return { entries: [...event.entries, { type: 'custom_message', customType: 'pi-supervisor', content: nudge, display: true }],
