@@ -52,6 +52,16 @@ bench/shop/eval.sh --reference    # 改評參考實作,用來確認測試本身�
 
 `eval.sh --reference followup` 用參考實作驗證這套變更需求本身,參考實作會全數通過。
 
+## 營運資料持久化(R-13)
+
+`durable/` 在第一版 PRD 後面加上 §7:商店要上線營運,資料必須撐過 `serve.sh` 重啟,但儲存方式仍由 Supervisor 決定。驗收時,`acceptance/run.mjs` 給 `serve.sh` 一個空的 `DATA_DIR`。測試需要重啟時,打 `$SHOP_CONTROL/restart`,runner 會送 SIGTERM,再用同樣的 port 和 `DATA_DIR` 重新啟動。R-13 共 3 條:
+
+- 帳號、訂單、購物車、庫存、價格在重啟後都還在。
+- 重啟後 id 不會重複使用。
+- reset 後再重啟,只剩種子資料。
+
+從頭開發用 `SHOP_FIXTURES=durable SHOP_GOAL=goal-minimal.md bench/shop/start.sh shop-8`,`eval.sh` 會自動套用同一組 fixture。`eval.sh --reference durable` 會全數通過(120/120)。若把參考實作改成只存在記憶體,會有 2 條失敗。
+
 ## 評測
 
 `eval.sh` 會:
