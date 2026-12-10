@@ -24,6 +24,7 @@ export const DEFAULT_BUDGETS = Object.freeze({
   decisionMinutes: 10,   // how long a worker past its time limit keeps running while the Supervisor decides about it
   maxExtendFactor: 2,    // extensions can take an attempt to at most this many times the limit it started with
   exploreShare: 0.5,     // with an objective, a finished plan is not the end until this share of the dispatch or time budget is used,
+  offlineMinutes: 10,    // a worker's machine out of reach this long is taken as lost: the attempt is dropped and the task placed elsewhere
   maxReminders: 2,       // times a worker that ended its turn with nothing pushed is told to carry on, before the attempt fails
   maxHomeChecks: 2,      // failing checks on the user's own machine before a finished run completes anyway, with a warning
   maxStaleExperiments: 6, // or this many experiments in a row ended without earning a merge
@@ -171,7 +172,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // shared folder is a plain folder here. config.local.slots says how many at once.
   const localOnly = config.local ? { slots: Number.isInteger(config.local.slots) && config.local.slots > 0 ? config.local.slots : undefined } : undefined;
   const findMachines = async options => {
-    const found = await discover({ ...options, localOnly: Boolean(localOnly) });
+    const listed = await discover({ ...options, localOnly: Boolean(localOnly) });
+    // The probe is cached for hours; whether hc reaches the machine right now is not.
+    const states = await reachability(true);
+    const found = listed.map(machine => machine.usable && machine.name !== LOCAL && states[machine.name] && states[machine.name] !== 'connected'
+      ? { ...machine, usable: false, reason: `offline: hc reports it ${states[machine.name]}` } : machine);
     if (!localOnly) return found;
     return found.filter(machine => machine.name === LOCAL).map(machine => ({ ...machine,
       slots: localOnly.slots ?? Math.max(2, Math.min(4, Math.floor((machine.cpus || 4) / 2))) }));
@@ -234,6 +239,24 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
 
   const task = id => state.tasks.find(row => row.id === id);
   const running = () => state.attempts.filter(attempt => attempt.outcome === undefined);
+  // Time a worker's machine was out of reach does not count, neither against its time limit nor the project's budget.
+  const offlineMs = attempt => (attempt.offlineMs ?? 0) + (attempt.offlineSince ? (attempt.endedAt ?? now()) - attempt.offlineSince : 0);
+  const elapsedMs = attempt => (attempt.endedAt ?? now()) - attempt.startedAt - offlineMs(attempt);
+  const limitAt = attempt => attempt.startedAt + offlineMs(attempt) + limitOf(attempt) * 60_000;
+  // Whether hc still reaches each machine (hc machine ls), asked at most every 15 seconds. This machine always counts as
+  // reachable, and so does a machine hc reports no state for.
+  let reach;
+  async function reachability(fresh) {
+    if (!fresh && reach && now() - reach.at < 15_000) return reach.states;
+    const rows = await hc.machines?.().catch(() => undefined);
+    reach = { at: now(), states: Object.fromEntries((rows ?? []).filter(row => row.state).map(row => [row.name, row.state])) };
+    return reach.states;
+  }
+  const reachable = async (name, fresh) => name === LOCAL || ((await reachability(fresh))[name] ?? 'connected') === 'connected';
+  // After a terminal there could not be waited on: hc may still call a machine connected that has just gone down, so it
+  // is also asked to run a command there.
+  const answers = async name => (await reachable(name, true))
+    && (name === LOCAL || (await hc.exec(name, 'true', { timeoutMs: 20_000 }).catch(() => ({ code: 1 }))).code === 0);
   const journal = entry => appendFile(join(directory, 'journal.jsonl'), JSON.stringify({ at: now(), ...entry }) + '\n');
 
   async function save() {
@@ -250,7 +273,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   }
 
   // Time counts only while workers run, so a plan picked up days later is not already over budget.
-  const workerMinutes = () => Math.round(state.attempts.reduce((sum, attempt) => sum + (attempt.endedAt ?? now()) - attempt.startedAt, 0) / 60_000);
+  const workerMinutes = () => Math.round(state.attempts.reduce((sum, attempt) => sum + elapsedMs(attempt), 0) / 60_000);
 
   // The project's herdr workspaces show this progress. Publishing is queued and never awaited: a slow or unreachable
   // machine must not hold up dispatching, and a failure only leaves the view out of date.
@@ -496,7 +519,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // the new attempt's machine so the worker can take over what was finished (a timeout often ends work half done).
   async function carryOver(row, fetchFrom) {
     const previous = state.attempts.filter(attempt => attempt.taskId === row.id && attempt.outcome === 'failed').at(-1);
-    if (!previous) return undefined;
+    if (!previous || previous.lost) return undefined;
     const source = previous.fetchFrom ?? origin;
     const ref = source ? `refs/remotes/psv-worker/${previous.branch}` : `refs/heads/${previous.branch}`;
     if (source && (await git(['fetch', '-q', source, `+refs/heads/${previous.branch}:${ref}`])).code !== 0) return undefined;
@@ -527,7 +550,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       `[ "\${free:-0}" -ge ${Number(minFreeGb)} ] || { echo "PSV_LOW_DISK $free"; exit 3; }`,
       ...(shared ? [
         `shared=${sharedDir()}`, `mkdir -p "$shared"/${shq(row.id)}`,
-        ...(machine.name === shared.machine ? [] : [
+        ...(machine.name === shared.machine || !(await reachable(shared.machine, true)) ? [] : [
           `ssh -o BatchMode=yes ${shq(sharedTarget)} mkdir -p ${shq(shared.path)} || { echo "PSV_SHARED_FAILED cannot reach ${sharedTarget}"; exit 4; }`,
           `rsync -a --exclude='/*/local/' -e 'ssh -o BatchMode=yes' ${shq(`${sharedTarget}:${shared.path}/`)} "$shared/" || { echo "PSV_SHARED_FAILED rsync from ${sharedTarget}"; exit 4; }`,
         ]),
@@ -684,8 +707,15 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   // Sends a finished task's shared subfolder, without its local/ part, from its machine to the machine holding the shared
   // folder. It runs in a hidden terminal of its own rather than through hc exec, which stops after ten minutes, so a large
   // result can take as long as SYNC_MAX_MINUTES.
-  async function sendShared(row, attempt) {
+  async function sendShared(row, attempt, { defer = true } = {}) {
     if (!shared || !attempt.shared || attempt.machine === shared.machine) return { ok: true };
+    // The machine holding the shared folder may be down. The result stays on the worker's machine and is copied when
+    // both are reachable again (flushShared), so a machine failure does not fail work that is otherwise done.
+    if (defer && !(await reachable(shared.machine, true))) {
+      (state.pendingShared ??= []).push({ taskId: row.id, machine: attempt.machine, shared: attempt.shared, number: attempt.number });
+      await journal({ type: 'shared_deferred', taskId: row.id, machine: attempt.machine, home: shared.machine });
+      return { ok: true };
+    }
     const failed = detail => ({ ok: false, reason: `could not copy $PSV_SHARED/${row.id} from ${attempt.machine} to ${sharedTarget}: ${detail}` });
     const script = [
       `[ -d ${shq(`${attempt.shared}/${row.id}`)} ] || exit 0`,
@@ -1013,7 +1043,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     const screen = await hc.read(attempt.terminal, 25).catch(() => '');
     return {
       taskId: row.id, attempt: attempt.number, ...(row.kind ? { kind: row.kind } : {}), machine: attempt.machine, agent: attempt.agent, tier: attempt.tier,
-      minutesUsed: Math.round((now() - attempt.startedAt) / 6000) / 10, limitMinutes: limitOf(attempt), hardLimitMinutes: hardLimitOf(attempt),
+      minutesUsed: Math.round(elapsedMs(attempt) / 6000) / 10, limitMinutes: limitOf(attempt), hardLimitMinutes: hardLimitOf(attempt),
       canExtendByMinutes: Math.max(0, Math.min(hardLimitOf(attempt) - limitOf(attempt), budgets.maxMinutes - workerMinutes())),
       extensionsSoFar: attempt.extensions ?? 0, attemptsUsed: row.attemptsUsed ?? 0, projectMinutesLeft: Math.max(0, budgets.maxMinutes - workerMinutes()),
       verifiedByEngine: {
@@ -1042,7 +1072,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
   async function remind(attempt, waited) {
     if (!hc.send || waited.reason !== 'status' || waited.exit_code != null || waited.status === 'blocked') return false;
     if (!attempt.worktree || (attempt.reminders ?? 0) >= budgets.maxReminders) return false;
-    if (now() - attempt.startedAt > limitOf(attempt) * 60_000) return false;
+    if (elapsedMs(attempt) > limitOf(attempt) * 60_000) return false;
     const pushed = await hc.exec(attempt.machine, `cd ${shq(attempt.worktree)} && { git ls-remote --heads origin ${shq(`refs/heads/${attempt.branch}`)} | grep -q . && echo pushed || echo missing; }`,
       { timeoutMs: 60_000 }).catch(() => ({ code: 1, stdout: '' }));
     if (pushed.code !== 0 || !/^missing$/mu.test(pushed.stdout)) return false;
@@ -1058,6 +1088,146 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     return true;
   }
 
+  // Notifies a person, only when the engine cannot recover by itself: a task lost with its machine that no other machine
+  // can take, the Supervisor's model unreachable on every endpoint. Journaled always; config.alert.command (a shell line,
+  // the message in $PSV_ALERT) is run as well. The same alert is not repeated within half an hour.
+  const alerted = {};
+  async function alert(key, message) {
+    if (alerted[key] && now() - alerted[key] < 30 * 60_000) return false;
+    alerted[key] = now();
+    await journal({ type: 'alert', key, message });
+    if (config.alert?.command) {
+      await command('/bin/sh', ['-c', config.alert.command], { cwd: repo, timeoutMs: 30_000,
+        env: { ...process.env, PSV_ALERT: `${basename(repo)}: ${message}`, PSV_REPO: repo } });
+    }
+    return true;
+  }
+
+  // Marks running attempts whose machine hc cannot reach, and clears the mark when it is back. Returns those out of reach
+  // for budgets.offlineMinutes: their machine is taken as lost.
+  async function trackOffline(open, fresh) {
+    let changed = false;
+    for (const attempt of open) {
+      // One already out of reach must answer a command to count as back, not only be called connected by hc.
+      const up = attempt.offlineSince ? await answers(attempt.machine) : await reachable(attempt.machine, fresh);
+      if (!up && !attempt.offlineSince) {
+        attempt.offlineSince = now();
+        changed = true;
+        await journal({ type: 'machine_offline', machine: attempt.machine, taskId: attempt.taskId, number: attempt.number });
+      } else if (up && attempt.offlineSince) {
+        attempt.offlineMs = (attempt.offlineMs ?? 0) + now() - attempt.offlineSince;
+        delete attempt.offlineSince;
+        changed = true;
+        await journal({ type: 'machine_back', machine: attempt.machine, taskId: attempt.taskId, number: attempt.number });
+      }
+    }
+    return { changed, lost: open.filter(attempt => attempt.offlineSince && now() - attempt.offlineSince >= budgets.offlineMinutes * 60_000) };
+  }
+
+  // A worker whose machine stayed out of reach is abandoned: nothing it did can be fetched, so the attempt neither counts
+  // nor raises the tier, and the task is pending again for another machine. The worker is stopped once its machine is
+  // back (reapOrphans), so it never finishes beside the retry.
+  async function settleLost(attempt) {
+    const row = task(attempt.taskId);
+    const minutes = Math.round((now() - attempt.offlineSince) / 60_000);
+    attempt.offlineMs = (attempt.offlineMs ?? 0) + now() - attempt.offlineSince;
+    delete attempt.offlineSince;
+    delete attempt.decision;
+    attempt.endedAt = now();
+    attempt.outcome = 'failed';
+    attempt.lost = true;
+    attempt.reason = `${attempt.machine} could not be reached for ${minutes} minutes; the worker there was abandoned, and is stopped when the machine is back. This attempt is not counted.`;
+    (state.orphans ??= []).push({ machine: attempt.machine, terminal: attempt.terminal, workspaces: attempt.workspaces, taskId: row.id, number: attempt.number });
+    row.attemptsUsed = Math.max(0, (row.attemptsUsed ?? 1) - 1);
+    row.status = 'pending';
+    row.note = `attempt ${attempt.number} was lost with ${attempt.machine} (out of reach for ${minutes} minutes)`;
+    await journal({ type: 'settled', taskId: row.id, number: attempt.number, outcome: 'failed', lost: true, reason: attempt.reason });
+    return { taskId: row.id, attempt: attempt.number, machine: attempt.machine, agent: attempt.agent, outcome: 'lost', reason: attempt.reason, taskStatus: row.status };
+  }
+
+  // Stops workers abandoned with a lost machine, once hc reaches that machine again.
+  async function reapOrphans() {
+    if (!state.orphans?.length) return false;
+    const left = [];
+    for (const orphan of state.orphans) {
+      if (!(await reachable(orphan.machine, true))) { left.push(orphan); continue; }
+      await workspaces?.close(orphan.workspaces).catch(() => {});
+      await hc.kill(orphan.terminal);
+      await journal({ type: 'orphan_stopped', ...orphan, workspaces: undefined });
+    }
+    const changed = left.length !== state.orphans.length;
+    state.orphans = left;
+    return changed;
+  }
+
+  // Copies results that could not reach the shared folder's machine when their task finished.
+  async function flushShared() {
+    if (!state.pendingShared?.length || !(await reachable(shared.machine, true))) return false;
+    const left = [];
+    for (const entry of state.pendingShared) {
+      const sent = (await reachable(entry.machine, true)) ? await sendShared(task(entry.taskId) ?? { id: entry.taskId }, entry, { defer: false }) : { ok: false };
+      if (sent.ok) await journal({ type: 'shared_copied', taskId: entry.taskId, machine: entry.machine });
+      else left.push({ ...entry, triedAt: now() });
+    }
+    const changed = true;
+    state.pendingShared = left;
+    return changed;
+  }
+
+  // Starts workers for the given ready tasks, each on the best machine its tier allows. Used by dispatch, and by collect
+  // to place again a task lost with its machine, without waiting for the Supervisor.
+  async function place(rows, { machine, agent, minutes, taskId } = {}) {
+    const machines = await findMachines({ hc, now });
+    await ensureIntegration();
+    const dispatched = [];
+    const skipped = [];
+    for (const row of rows) {
+      checkBudgets();
+      if (state.stopped) { skipped.push({ taskId: row.id, reason: state.stopped.reason }); continue; }
+      const already = await passesAlready(row);
+      if (already !== undefined) {
+        const reason = `its acceptance command already passes on ${INTEGRATION}, before any work, so it checks nothing this task adds and a worker that did nothing would be accepted. `
+          + 'Rewrite it with plan_write so it runs the tests or checks this task itself owns (not only those of the tasks it depends on), or mark the task kind refactor if it is meant to change nothing visible.';
+        row.note = `not dispatched: ${reason}`;
+        await journal({ type: 'verify_passes_already', taskId: row.id, output: tail(already, 400) });
+        skipped.push({ taskId: row.id, reason });
+        continue;
+      }
+      // The task's tier picks the agent. When no machine can run that tier's agent (not installed, not signed in, out of
+      // quota), the task goes up to the next tier rather than wait. An agent named by the task or the caller is kept.
+      const fixed = row.agent ?? agent;
+      const tried = [];
+      let placed = false;
+      for (const tier of fixed ? [tierOf(row)] : TIERS.slice(TIERS.indexOf(tierOf(row)))) {
+        const tierTried = [];
+        for (const option of choicesOf(tier, fixed)) {
+          const label = option.agent ? `${tier} ${option.agent}` : tier;
+          // An agent that turns out to be unusable is remembered, so the next choice falls on another agent or machine.
+          for (;;) {
+            const { choice, reasons } = chooseMachine(row, machines, machine, option.agent);
+            if (!choice) { tierTried.push(`${label}: ${reasons.join('; ') || `no machine named ${machine}`}`); break; }
+            try {
+              const attempt = await startAttempt(row, choice, tier, taskId !== undefined && minutes ? { ...option, minutes } : option);
+              dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, tier: attempt.tier, terminal: attempt.terminal, branch: attempt.branch });
+              placed = true;
+              break;
+            } catch (error) {
+              if (error.code === 'AGENT_UNUSABLE') continue;
+              tierTried.push(`${label}: ${error.message}`);
+              break;
+            }
+          }
+          if (placed) break;
+        }
+        tried.push(...tierTried);
+        // A machine that can run one of this tier's agents but has no room yet: wait for it rather than spend a stronger tier.
+        if (placed || tierTried.some(reason => /: busy\b|GB free/u.test(reason))) break;
+      }
+      if (!placed) skipped.push({ taskId: row.id, reason: tried.join(' | ') });
+    }
+    return { dispatched, skipped };
+  }
+
   async function settle(attempt, { stopped, why } = {}) {
     const row = task(attempt.taskId);
     // The views go first: a herdr pane still attached to a terminal that is killed under it can leave herdr's screen stuck.
@@ -1067,7 +1237,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     const pushLeftovers = async () => {
       if (attempt.worktree) await hc.exec(attempt.machine, `cd ${shq(attempt.worktree)} && git push -q origin ${shq(`HEAD:refs/heads/${attempt.branch}`)}`, { timeoutMs: 120_000 }).catch(() => {});
     };
-    const used = Math.round((now() - attempt.startedAt) / 6000) / 10;
+    const used = Math.round(elapsedMs(attempt) / 6000) / 10;
     let screen = '';
     let result;
     if (stopped) {
@@ -1162,8 +1332,10 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         ...(['pending', 'failed'].includes(row.status) && tierOf(row) !== (row.tier ?? DEFAULT_TIER) ? { nextTier: tierOf(row) } : {}),
         verify: row.verify, attemptsUsed: row.attemptsUsed ?? 0,
         ...(ready(row) ? { ready: true } : {}), ...(row.note ? { note: row.note } : {}) })),
-      running: running().map(({ taskId, machine, agent, tier, model, effort, limitMinutes, terminal, startedAt }) => ({ taskId, machine, agent, ...(tier ? { tier } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(limitMinutes ? { limitMinutes } : {}), terminal,
-        minutes: Math.round((now() - startedAt) / 60_000) })),
+      running: running().map(attempt => { const { taskId, machine, agent, tier, model, effort, limitMinutes, terminal, offlineSince } = attempt; return { taskId, machine, agent, ...(tier ? { tier } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(limitMinutes ? { limitMinutes } : {}), terminal,
+        minutes: Math.round(elapsedMs(attempt) / 60_000), ...(offlineSince ? { offline: `${machine} out of reach for ${Math.round((now() - offlineSince) / 60_000)} minutes; this time is not counted, and after ${budgets.offlineMinutes} the task is placed elsewhere` } : {}) }; }),
+      ...(state.orphans?.length ? { abandoned: state.orphans.map(({ machine, terminal, taskId }) => ({ machine, terminal, taskId })) } : {}),
+      ...(state.pendingShared?.length ? { sharedNotCopied: state.pendingShared.map(({ taskId, machine }) => `${taskId} on ${machine}`) } : {}),
       budgets: { ...budgets, dispatchesUsed: state.counters.dispatches, replansUsed: state.counters.replans,
         minutesUsed: workerMinutes() },
     };
@@ -1173,6 +1345,9 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
 
   return {
     repo, projectKey,
+    // For the extension: notify a person (see alert), and record what it did on its own in the journal.
+    alert: (key, message) => alert(key, message),
+    journal: entry => journal(entry),
     status: () => exclusive(async () => { await adoptPlanFile(); return summary(); }),
 
     plan: () => exclusive(async () => { await adoptPlanFile(); return { ...summary(), tasks: state.tasks.map(({ attemptsUsed, ...row }) => row) }; }),
@@ -1206,54 +1381,8 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       requireThat(taskId === undefined || rows[0], 'UNKNOWN_TASK', `No task ${taskId}`);
       if (taskId !== undefined) requireThat(ready(rows[0]), 'NOT_READY',
         `${taskId} is ${rows[0].status}${rows[0].status === 'pending' ? ' and waits for ' + waitsFor(rows[0]).join(', ') : ''}`);
-      const machines = await findMachines({ hc, now });
-      await ensureIntegration();
-      const dispatched = [];
-      const skipped = [];
-      for (const row of rows) {
-        checkBudgets();
-        if (state.stopped) { skipped.push({ taskId: row.id, reason: state.stopped.reason }); continue; }
-        const already = await passesAlready(row);
-        if (already !== undefined) {
-          const reason = `its acceptance command already passes on ${INTEGRATION}, before any work, so it checks nothing this task adds and a worker that did nothing would be accepted. `
-            + 'Rewrite it with plan_write so it runs the tests or checks this task itself owns (not only those of the tasks it depends on), or mark the task kind refactor if it is meant to change nothing visible.';
-          row.note = `not dispatched: ${reason}`;
-          await journal({ type: 'verify_passes_already', taskId: row.id, output: tail(already, 400) });
-          skipped.push({ taskId: row.id, reason });
-          continue;
-        }
-        // The task's tier picks the agent. When no machine can run that tier's agent (not installed, not signed in, out of
-        // quota), the task goes up to the next tier rather than wait. An agent named by the task or the caller is kept.
-        const fixed = row.agent ?? agent;
-        const tried = [];
-        let placed = false;
-        for (const tier of fixed ? [tierOf(row)] : TIERS.slice(TIERS.indexOf(tierOf(row)))) {
-          const tierTried = [];
-          for (const option of choicesOf(tier, fixed)) {
-            const label = option.agent ? `${tier} ${option.agent}` : tier;
-            // An agent that turns out to be unusable is remembered, so the next choice falls on another agent or machine.
-            for (;;) {
-              const { choice, reasons } = chooseMachine(row, machines, machine, option.agent);
-              if (!choice) { tierTried.push(`${label}: ${reasons.join('; ') || `no machine named ${machine}`}`); break; }
-              try {
-                const attempt = await startAttempt(row, choice, tier, taskId !== undefined && minutes ? { ...option, minutes } : option);
-                dispatched.push({ taskId: row.id, machine: attempt.machine, agent: attempt.agent, tier: attempt.tier, terminal: attempt.terminal, branch: attempt.branch });
-                placed = true;
-                break;
-              } catch (error) {
-                if (error.code === 'AGENT_UNUSABLE') continue;
-                tierTried.push(`${label}: ${error.message}`);
-                break;
-              }
-            }
-            if (placed) break;
-          }
-          tried.push(...tierTried);
-          // A machine that can run one of this tier's agents but has no room yet: wait for it rather than spend a stronger tier.
-          if (placed || tierTried.some(reason => /: busy\b|GB free/u.test(reason))) break;
-        }
-        if (!placed) skipped.push({ taskId: row.id, reason: tried.join(' | ') });
-      }
+      const { dispatched, skipped } = await place(rows, { machine, agent, minutes, taskId });
+      await reapOrphans();
       await save();
       return { dispatched, skipped, ...summary() };
     }),
@@ -1262,8 +1391,25 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
     collect: ({ waitSeconds = 170 } = {}) => exclusive(async () => {
       await adoptPlanFile();
       const seconds = Math.min(Math.max(Math.trunc(waitSeconds) || 0, 1), 600);
-      const open = running();
       const settled = [];
+      const redispatched = [];
+      let changed = (await reapOrphans()) | (await flushShared());
+      // A machine out of reach stops the clock of its workers; one gone for good gives its tasks to other machines.
+      const offline = await trackOffline(running(), true);
+      changed ||= offline.changed;
+      for (const attempt of offline.lost) settled.push(await settleLost(attempt));
+      if (offline.lost.length) {
+        const rows = [...new Set(offline.lost.map(attempt => attempt.taskId))].map(task).filter(row => ready(row));
+        if (rows.length) {
+          const placed = await place(rows);
+          redispatched.push(...placed.dispatched);
+          for (const { taskId: id, reason } of placed.skipped) {
+            await alert(`unplaced-${id}`, `${id} was lost with its machine and no other machine can take it now: ${reason}`);
+          }
+        }
+      }
+      if (changed || offline.lost.length) await save();
+      const open = running().filter(attempt => !attempt.offlineSince);
       if (open.length) {
         // A worker at its time limit is not stopped: it keeps running while the Supervisor, given what the engine can
         // verify about its progress, decides (the decide operation). It is stopped here only when no decision came in
@@ -1271,11 +1417,11 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         const expired = new Set();
         const fresh = [];
         for (const attempt of open) {
-          if (now() - attempt.startedAt <= limitOf(attempt) * 60_000) continue;
+          if (attempt.offlineSince || elapsedMs(attempt) <= limitOf(attempt) * 60_000) continue;
           if (attempt.decision) { if (now() >= attempt.decision.deadline) expired.add(attempt); continue; }
           if (limitOf(attempt) >= hardLimitOf(attempt) || workerMinutes() >= budgets.maxMinutes) { expired.add(attempt); continue; }
           const report = await progressReport(attempt);
-          attempt.decision = { at: now(), deadline: Math.min(now() + budgets.decisionMinutes * 60_000, attempt.startedAt + hardLimitOf(attempt) * 60_000), report };
+          attempt.decision = { at: now(), deadline: Math.min(now() + budgets.decisionMinutes * 60_000, attempt.startedAt + offlineMs(attempt) + hardLimitOf(attempt) * 60_000), report };
           await journal({ type: 'decision_needed', ...report });
           fresh.push(attempt);
         }
@@ -1303,10 +1449,12 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
               if (await remind(attempt, result)) { reminded = true; return; }
               ended.add(attempt);
             },
-            // A terminal that can no longer be waited on has ended; its branch decides the outcome.
-            error => {
+            // A terminal that can no longer be waited on has ended, and its branch decides the outcome, unless hc cannot reach
+            // its machine: then it is out of reach, not finished.
+            async error => {
               if (finished) return;
               if (error.code !== 'HC_ERROR') throw error;
+              if (!(await answers(attempt.machine))) { attempt.offlineSince ??= now(); reminded = true; return; }
               ended.add(attempt);
             }));
           try {
@@ -1327,7 +1475,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         }
       }
       await checkAtHome();
-      return { settled, ...summary() };
+      return { settled, ...(redispatched.length ? { redispatched } : {}), ...summary() };
     }),
 
     // The Supervisor's decision about a worker that reached its time limit (see collect). extend: it keeps running for up
@@ -1348,7 +1496,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
         requireThat(room > 0, 'CANNOT_EXTEND', `${taskId} cannot be extended: it is at its hard limit of ${hardLimitOf(attempt)} minutes or the project's time budget is used up. Choose submit or stop.`);
         const granted = Math.min(Number(minutes), room);
         // Counted from now: the time spent waiting for this decision is not taken out of the extension.
-        attempt.limitMinutes = Math.min(hardLimitOf(attempt), (now() - attempt.startedAt) / 60_000 + granted);
+        attempt.limitMinutes = Math.min(hardLimitOf(attempt), elapsedMs(attempt) / 60_000 + granted);
         attempt.extensions = (attempt.extensions ?? 0) + 1;
         delete attempt.decision;
         await journal({ type: 'decided', ...record, minutes: granted, limitMinutes: attempt.limitMinutes });
@@ -1370,24 +1518,36 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
       const POLL_BLOCKED_MS = 30_000;
       for (;;) {
         if (signal?.aborted) return { reason: 'aborted' };
-        const open = running();
-        if (!open.length) return { reason: 'idle' };
+        // Work for collect that no worker announces: a machine came back (abandoned workers to stop, results to copy).
+        const back = async names => { for (const name of names) if (await reachable(name)) return true; return false; };
+        if (await back([...(state.orphans ?? []).map(orphan => orphan.machine), ...((state.pendingShared ?? []).some(entry => !entry.triedAt || now() - entry.triedAt > 5 * 60_000) && shared ? [shared.machine] : [])])) return { reason: 'reachable' };
+        const all = running();
+        if (!all.length && !state.orphans?.length && !state.pendingShared?.length) return { reason: 'idle' };
+        const offline = await trackOffline(all);
+        if (offline.changed) await exclusive(save);
+        if (offline.lost.length) return { reason: 'lost' };
+        const open = all.filter(attempt => !attempt.offlineSince);
+        const away = all.filter(attempt => attempt.offlineSince);
         const at = now();
         const blockedUntil = attempt => attempt.blockedSince + budgets.blockedMinutes * 60_000;
         // Past its limit: the Supervisor is asked once ('overdue'); after that only the decision running out is news.
         if (open.some(attempt => attempt.decision && at >= attempt.decision.deadline)) return { reason: 'expired' };
-        if (open.some(attempt => !attempt.decision && at - attempt.startedAt > limitOf(attempt) * 60_000)) return { reason: 'overdue' };
+        if (open.some(attempt => !attempt.decision && elapsedMs(attempt) > limitOf(attempt) * 60_000)) return { reason: 'overdue' };
         if (open.some(attempt => attempt.blockedSince && at >= blockedUntil(attempt))) return { reason: 'blocked' };
         // A worker at a question answers a wait at once, so it is checked every so often instead of waited on.
         const blocked = open.filter(attempt => attempt.blockedSince);
-        const deadlines = [...open.map(attempt => (attempt.decision ? attempt.decision.deadline : attempt.startedAt + limitOf(attempt) * 60_000) + 250),
-          ...blocked.map(attempt => Math.min(blockedUntil(attempt) + 1000, at + POLL_BLOCKED_MS))];
+        // Machines out of reach, and those with abandoned workers or results to copy, are looked at as often.
+        const deadlines = [...open.map(attempt => (attempt.decision ? attempt.decision.deadline : limitAt(attempt)) + 250),
+          ...blocked.map(attempt => Math.min(blockedUntil(attempt) + 1000, at + POLL_BLOCKED_MS)),
+          ...away.map(attempt => Math.min(attempt.offlineSince + budgets.offlineMinutes * 60_000 + 1000, at + POLL_BLOCKED_MS)),
+          ...(state.orphans?.length || state.pendingShared?.length ? [at + POLL_BLOCKED_MS] : [])];
         const seconds = Math.min(Math.max(Math.ceil((Math.min(...deadlines) - at) / 1000), 1), 540);
         const abort = new AbortController();
         const stop = () => abort.abort();
         signal?.addEventListener('abort', stop, { once: true });
         let news;
         let reminded = false;
+        let offlineChanged = false;
         const waits = open.filter(attempt => !attempt.blockedSince).map(attempt => hc.wait(attempt.terminal, seconds, abort.signal).then(
           async result => {
             if (result.reason === 'timeout') return;
@@ -1396,8 +1556,13 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
             else if (await remind(attempt, result)) reminded = true;
             else news = 'ended';
           },
-          // A terminal that can no longer be waited on has ended, unless this wait was called off.
-          () => { if (!abort.signal.aborted) news = 'ended'; }));
+          // A terminal that can no longer be waited on has ended, unless this wait was called off or hc cannot reach its
+          // machine: then the machine is out of reach, which the next round records.
+          async () => {
+            if (abort.signal.aborted) return;
+            if (await answers(attempt.machine)) news = 'ended';
+            else if (!attempt.offlineSince) { attempt.offlineSince = now(); offlineChanged = true; }
+          }));
         try {
           await Promise.race([...waits, new Promise(resolve => {
             const timer = setTimeout(resolve, seconds * 1000 + 500);
@@ -1407,7 +1572,7 @@ export async function createEngine({ repo, hc, config = {}, now = Date.now, disc
           abort.abort();
           signal?.removeEventListener('abort', stop);
         }
-        if (reminded) await exclusive(save);
+        if (reminded || offlineChanged) await exclusive(save);
         if (news) return { reason: news };
         for (const attempt of blocked) {
           const info = await hc.get(attempt.terminal).catch(() => ({ state: 'finished' }));

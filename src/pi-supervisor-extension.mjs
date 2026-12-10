@@ -100,6 +100,17 @@ export function runError(messages) {
 export const RETRY_MINUTES = Object.freeze([1, 2, 5, 10, 15]);
 export const retryDelayMinutes = failures => RETRY_MINUTES[Math.min(Math.max(failures, 0), RETRY_MINUTES.length - 1)];
 
+// What the engine settled by itself, for the message that wakes the Supervisor.
+export function settledReport(collected) {
+  const lines = (collected?.settled ?? []).map(row => `- ${row.taskId} attempt ${row.attempt} on ${row.machine}: ${row.outcome}`
+    + (row.experiment ? ` (experiment ${row.experiment}${row.integrated === false ? ', code not merged' : ''})` : '')
+    + (row.score !== undefined ? `, score ${row.score}` : '')
+    + (row.reason ? `: ${row.reason.split('\n')[0].slice(0, 240)}` : '')
+    + (row.taskStatus ? ` [task now ${row.taskStatus}]` : ''));
+  for (const row of collected?.redispatched ?? []) lines.push(`- ${row.taskId} placed again on ${row.machine} (${row.agent}, ${row.tier})`);
+  return lines.join('\n');
+}
+
 // Decides whether a supervisor about to stop should be sent back to work, and with what instruction. While workers run
 // and nothing else is to be done it is let stop: the worker watch (below) wakes it when a worker stops.
 export function nextNudge(status, memory) {
@@ -169,49 +180,89 @@ export default async function (pi) {
   let reported = false;
   const report = text => { if (process.stdout.isTTY && process.env.PI_PROGRAM_STATUS !== '0') process.stdout.write(text); };
   const stopWatching = () => { watching?.abort(); watching = undefined; };
+  // The error that ended the last run, while the model cannot be reached.
+  let lastError;
   const WAKE = {
-    ended: 'A worker has stopped. Call collect and act on the results.',
-    blocked: 'A worker has been stuck at a question too long. Call collect.',
     overdue: 'A worker reached its time limit and is still running. Call collect for its progress report, then call decide.',
-    expired: 'A worker past its time limit was stopped, because no decision came in time or it reached its hard limit, and what it had committed was checked. Call plan_read and carry on.',
+    error: 'Could not watch the workers. Call collect.',
   };
+  // What engine.watch reports that the engine settles itself, without the model: a worker stopped, stuck too long, out of
+  // time with no decision; a machine lost (its tasks go to other machines) or back (abandoned workers are stopped).
+  const SETTLE = new Set(['ended', 'blocked', 'expired', 'lost', 'reachable']);
+  const modelDown = () => Boolean(lastError);
   async function watchWorkers() {
     if (watching) return;
     const controller = watching = new AbortController();
-    let result;
-    try {
-      const status = await engine.status();
-      if (!status.goal || status.complete || status.stopped || !status.running.length) result = { reason: 'idle' };
-      else {
-        // Said again shortly after, in case Pi's own `done` for the run that just ended comes later than this.
-        report(waitingReport(status));
-        const again = setTimeout(() => { if (watching === controller) report(waitingReport(status)); }, 1500);
-        reported = true;
-        try { result = await engine.watch({ signal: controller.signal }); } finally { clearTimeout(again); }
+    const aborted = () => watching !== controller || controller.signal.aborted;
+    for (;;) {
+      let result;
+      let collected;
+      try {
+        const status = await engine.status();
+        // Abandoned workers to stop and results to copy keep the watch going until their machine is back, even when the
+        // run has ended.
+        const loose = status.abandoned?.length || status.sharedNotCopied?.length;
+        if (!status.goal || (!loose && (status.complete || status.stopped || !status.running.length))) result = { reason: 'idle' };
+        else {
+          // Said again shortly after, in case Pi's own `done` for the run that just ended comes later than this.
+          const say = () => report(modelDown() ? statusReport('blocked', `模型無法連線（${lastError.slice(0, 80)}）；引擎繼續看守 ${status.running.length} 個 Worker`) : waitingReport(status));
+          say();
+          const again = setTimeout(() => { if (!aborted()) say(); }, 1500);
+          reported = true;
+          try { result = await engine.watch({ signal: controller.signal }); } finally { clearTimeout(again); }
+        }
+        // The engine settles stopped workers and lost machines itself, so nothing waits on the model to do it.
+        if (SETTLE.has(result.reason) && !aborted()) collected = await engine.collect({ waitSeconds: 1 });
+      } catch (error) {
+        // hc may be briefly unreachable: wait a minute so a broken watch does not wake the model in a loop.
+        await new Promise(resolve => { const timer = setTimeout(resolve, 60_000); controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); });
+        result = { reason: 'error', message: error.message };
       }
-      // The stop at the hard limit does not wait for the model: the engine carries it out here.
-      if (result.reason === 'expired' && !controller.signal.aborted) await engine.collect({ waitSeconds: 1 });
-    } catch (error) {
-      // hc may be briefly unreachable: wait a minute so a broken watch does not wake the model in a loop.
-      await new Promise(resolve => { const timer = setTimeout(resolve, 60_000); controller.signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true }); });
-      result = { reason: 'error', message: error.message };
-    }
-    if (watching !== controller || controller.signal.aborted) return;
-    watching = undefined;
-    if (result.reason === 'idle' || result.reason === 'aborted') {
-      // Nothing is left to wait for and no run follows: take the waiting status back.
-      if (reported) report(statusReport('done', 'pi-supervisor'));
-      reported = false;
+      if (aborted()) return;
+      if (result.reason === 'idle' || result.reason === 'aborted') {
+        watching = undefined;
+        // Nothing is left to wait for and no run follows: take the waiting status back.
+        if (reported && !modelDown()) report(statusReport('done', 'pi-supervisor'));
+        reported = false;
+        return;
+      }
+      const news = settledReport(collected);
+      // Nothing for the model to act on (a reminded worker, a reaped worker), or no model to act: keep watching. A
+      // Supervisor whose model is down is woken by its retry timer and then reads what was settled meanwhile.
+      if ((SETTLE.has(result.reason) && !news) || modelDown()) continue;
+      watching = undefined;
+      await backToPrimary();
+      const content = news
+        ? `The engine settled what changed while you waited:\n${news}\nCall plan_read and carry on: dispatch what is ready, and change the plan where a result calls for it.`
+        : WAKE[result.reason] ?? `${WAKE.error} (${result.message})`;
+      pi.sendMessage({ customType: 'pi-supervisor', content, display: true }, { triggerTurn: true, deliverAs: 'followUp' });
       return;
     }
-    const content = WAKE[result.reason] ?? `Could not watch the workers (${result.message}). Call collect.`;
-    pi.sendMessage({ customType: 'pi-supervisor', content, display: true }, { triggerTurn: true, deliverAs: 'followUp' });
   }
+  // The Supervisor's model, and the fallbacks to try in turn when it cannot be reached (config.json fallbackModels, as
+  // "provider/model"). They should reach the model by another route than the primary, e.g. a different proxy or provider.
+  const fallbacks = (Array.isArray(config.fallbackModels) ? config.fallbackModels : []).filter(name => typeof name === 'string' && name.includes('/'));
+  let models;
+  let modelIndex = 0;
+  let switchedAt = 0;
+  let lastCtx;
+  async function useModel(index) {
+    const name = models?.[index];
+    const [provider, ...rest] = (name ?? '').split('/');
+    const model = name && lastCtx?.modelRegistry?.find(provider, rest.join('/'));
+    if (!model || !(await pi.setModel(model).catch(() => false))) return false;
+    await engine.journal({ type: 'supervisor_model', model: name, ...(lastError ? { because: lastError.slice(0, 200) } : {}) }).catch(() => {});
+    modelIndex = index;
+    switchedAt = Date.now();
+    return true;
+  }
+  // After half an hour on a fallback, the next wake-up tries the primary model again.
+  const backToPrimary = async () => { if (modelIndex > 0 && Date.now() - switchedAt > 30 * 60_000) await useModel(0); };
+  let streak = 0;
   // A run that ended because the model could not be reached is not the Supervisor deciding to stop: nudges sent into it
   // fail the same way and would use up the nudging at once, leaving an unfinished run idle for good. Instead it is woken
   // again after a growing pause (RETRY_MINUTES), without limit while the run is unfinished; nothing about the plan or
   // the workers changes meanwhile, and the wake-up tells it to look at everything that happened.
-  let lastError;
   let failures = 0;
   let retry;
   const cancelRetry = () => { if (retry) clearTimeout(retry); retry = undefined; };
@@ -221,26 +272,44 @@ export default async function (pi) {
     if (!status.goal || status.complete || status.stopped) return;
     const minutes = retryDelayMinutes(failures);
     failures++;
-    report(statusReport('working', `模型呼叫失敗（${lastError.slice(0, 120)}），${minutes} 分鐘後重試（第 ${failures} 次）`));
+    report(statusReport(streak > 1 ? 'blocked' : 'working', `模型呼叫失敗（${lastError.slice(0, 120)}），${minutes} 分鐘後重試（第 ${failures} 次）`));
     reported = true;
+    // Workers are still watched and settled by the engine while the model is out.
+    watchWorkers().catch(() => {});
     retry = setTimeout(() => {
       retry = undefined;
       pi.sendMessage({ customType: 'pi-supervisor', display: true,
-        content: `Your last turn failed because the model could not be reached (${lastError}); you were woken again after a pause. Workers may have stopped meanwhile: call collect, then plan_read, and carry on.` },
+        content: `Your last turn failed because the model could not be reached (${lastError}); you were woken again after a pause. The engine kept settling workers and placing tasks lost with a machine meanwhile: call plan_read, then collect, and carry on.` },
       { triggerTurn: true, deliverAs: 'followUp' });
     }, minutes * 60_000);
     retry.unref?.();
   }
   pi.on('agent_end', event => { lastError = runError(event.messages); });
   pi.on('agent_start', () => { stopWatching(); cancelRetry(); });
-  pi.on('agent_settled', event => {
+  pi.on('agent_settled', async (event, ctx) => {
+    lastCtx = ctx ?? lastCtx;
     if (event.aborted) return;
-    if (lastError) { retryLater().catch(() => {}); return; }
+    if (lastError) {
+      streak++;
+      // The next try goes to the next model on the list, so one unreachable endpoint does not stop the run.
+      if (models?.length > 1) await useModel((modelIndex + 1) % models.length).catch(() => false);
+      if (streak >= Math.max(2, models?.length ?? 1)) {
+        await engine.alert('supervisor-model', `the Supervisor's model cannot be reached (${lastError.slice(0, 200)})${models?.length > 1 ? ` on any of ${models.join(', ')}` : '; no fallbackModels are configured'}. The engine keeps settling workers and placing lost tasks; planning waits for the model.`).catch(() => {});
+      }
+      retryLater().catch(() => {});
+      return;
+    }
+    streak = 0;
     failures = 0;
     watchWorkers().catch(() => {});
   });
   // A Supervisor reopened without a message (pi-supervisor run again with no goal) still hears from its workers.
-  pi.on('session_start', () => { watchWorkers().catch(() => {}); });
+  pi.on('session_start', (_event, ctx) => {
+    lastCtx = ctx ?? lastCtx;
+    const active = ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+    models = active ? [active, ...fallbacks.filter(name => name !== active)] : fallbacks;
+    watchWorkers().catch(() => {});
+  });
   pi.on('session_shutdown', () => { stopWatching(); cancelRetry(); });
 
   pi.on('agent_before_settle', async event => {

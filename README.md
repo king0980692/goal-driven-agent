@@ -53,6 +53,17 @@ Supervisor 的模型呼叫失敗(端點連不上、供應商故障,Pi 自己的�
 
 Worker 做到一半就結束自己那一輪(停在輸入框、分支還沒推上去)時,engine 會直接送訊息要它繼續做完並推送,不會叫醒 Supervisor 的模型,也不算一次失敗。最多提醒 `budgets.maxReminders`(預設 2)次,之後仍沒推送才照舊判為失敗並重派;journal 會記一筆 `reminded`。
 
+### 機器或模型故障時
+
+規劃與判斷由 Supervisor(LLM)負責;狀態、故障偵測、預算結算和故障恢復由 engine 負責,不需要模型:
+
+- **Worker 停下就由 engine 結算**:extension 的看守一發現 Worker 停了,就直接執行驗收、合併、記錄分數,再把結果寫在喚醒訊息裡交給 Supervisor。模型連不上時也照樣結算,看守不會停。
+- **機器連不上不計時**:hc 回報機器不是 `connected`,或 `hc wait` 失敗且機器連 `true` 都跑不了時,那台機器上的 Worker 標為 `offline`,這段時間不算進它的時限,也不算進 `maxMinutes`。
+- **連不上太久就改派**:超過 `budgets.offlineMinutes`(預設 10 分鐘),engine 放棄這次嘗試(不扣嘗試次數、不升級),立刻依原計畫把任務派到其他可用的機器;原機器回來後,engine 會把被放棄的 Worker 停掉,不會兩邊同時跑完。
+- **shared 資料夾所在機器離線**:新 Worker 用自己機器上現有的副本開工;做完的成果先留在 Worker 機器上,等 shared 機器回來再補送(`status` 的 `sharedNotCopied`)。`plan.md`、`state.json`、journal 和 `psv/integration` 本來就只存在執行 Supervisor 的這台機器上,不依賴任何 Worker 機器。
+- **Supervisor 的模型備援**:`config.json` 的 `fallbackModels`(如 `["anthropic/claude-opus-5-5"]`)是模型呼叫失敗時依序改用的模型,應該走和主模型不同的路線(另一個 proxy 或 provider)。用備援 30 分鐘後,下一次喚醒會試著換回主模型。
+- **告警**:只有 engine 自己救不回來時才通知人:遺失的任務沒有任何機器能接手,或 Supervisor 的模型在所有備援上都連不上。一律記在 journal(`alert`);`config.json` 的 `alert.command` 會同時執行,訊息在 `$PSV_ALERT`,例如 `{"alert": {"command": "echo \"$PSV_ALERT\" >> ~/psv-alerts.log"}}`,或改成送到手機通知服務的指令。同一件事半小時內只通知一次。
+
 每次派工會在 Worker 所在機器的 herdr 以 git worktree 開啟該任務的 workspace,顯示該 Worker 的 terminal;同一專案的任務都歸在一個以專案命名的 workspace 底下,它本身的 pane 顯示該專案 `plan.md` 的執行狀況(各任務狀態、所在機器與 agent、預算用量),由 Supervisor 每次更新進度時寫到該機器的專案資料夾;最後一個任務結束時一併關閉。只在 Worker 所在的機器開啟,執行 Supervisor 的這台不會開。任務驗收後自動關閉。Worker 的 terminal 帶有 `herdr-native.hidden=1` 標籤,herdr 不會把它加進你原有的 workspace。該機器沒有執行中的 herdr 時略過,也可在 `config.json` 設 `"workspaces": false` 關閉。
 
 在一般資料夾執行時,`pi-supervisor` 會自動 `git init` 並建立一個空的首次 commit(家目錄、`/` 與系統暫存目錄除外)。Worker 只看得到已 commit 的內容,資料夾裡既有但未提交的檔案需要你先自行提交。

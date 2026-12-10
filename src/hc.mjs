@@ -34,7 +34,7 @@ export function createHc({ binary = 'hc' } = {}) {
     async machines() {
       const { machines = [] } = parse(await run(binary, ['machine', 'ls', '--json']), 'machine ls');
       return machines.map(row => (typeof row === 'string' ? { name: row } : row)).filter(row => row?.name)
-        .map(({ name, target, via }) => ({ name, target, via: Boolean(via) }));
+        .map(({ name, target, via, state }) => ({ name, target, via: Boolean(via), ...(state ? { state } : {}) }));
     },
     // Runs a shell line without a terminal and reports its exit code instead of throwing on non-zero.
     // hc ends the command after its own timeout (60 s unless told, at most 600 s), so the limit is passed on to hc too.

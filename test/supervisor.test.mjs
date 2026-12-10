@@ -8,7 +8,7 @@ import { createHc, LOCAL } from '../src/hc.mjs';
 import { parseProbe } from '../src/machines.mjs';
 import { testResults, normalizeObjective, parsePlan, renderPlan, validateTasks } from '../src/plan.mjs';
 import { createWorkspaces } from '../src/herdr-workspace.mjs';
-import { nextNudge, retryDelayMinutes, runError, waitingReport } from '../src/pi-supervisor-extension.mjs';
+import { nextNudge, retryDelayMinutes, runError, settledReport, waitingReport } from '../src/pi-supervisor-extension.mjs';
 import { BEST, scoreOfLine, createEngine, projectKeyOf, withEffort, INTEGRATION, withModel } from '../src/supervisor-engine.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
@@ -21,6 +21,7 @@ id=$(printf '%s' "$prompt" | sed -n '1s/.*task \\([^:]*\\):.*/\\1/p')
 branch=$(git rev-parse --abbrev-ref HEAD)
 case "$prompt" in *MODE_SILENT*) exit 0 ;; esac
 case "$prompt" in *MODE_SLOW*) sleep 3 ;; esac
+case "$prompt" in *MODE_LONG*) sleep 6 ;; esac
 case "$prompt" in *MODE_SHARED*) echo weights > "$PSV_SHARED/$id/model.bin"; echo done > "$id.txt" ;; *MODE_BIG*) head -c 2000000 /dev/zero > big.bin; echo done > "$id.txt" ;; *MODE_PARTIAL*) echo part > part.txt ;; *MODE_WRONG*) echo wrong > wrong.txt ;; *MODE_BLOCKED*) echo "no credentials" > BLOCKED.md; echo x > "$id.txt" ;; *) echo done > "$id.txt" ;; esac
 case "$prompt" in *MODE_EXP_NEG*) mkdir -p experiments; printf '{"hypothesis":"h","outcome":"negative","baseline_metrics":{"acc":0.8},"metrics":{"acc":0.7},"reproduction_command":"sh run.sh","conclusion":"worse than the baseline"}' > "experiments/$id.json" ;; esac
 case "$prompt" in *MODE_SCORE_*) printf '%s' "$prompt" | sed -n 's/.*MODE_SCORE_\\([0-9.]*\\).*/\\1/p' | head -1 > score.txt ;; esac
@@ -69,7 +70,7 @@ function localHc() {
   };
 }
 
-function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers, shared, maxFileMb, local: localMode } = {}) {
+function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers, shared, maxFileMb, local: localMode, now, alert } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'psv-test-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'project');
@@ -83,8 +84,8 @@ function fixture(t, { machines, budgets, workspaces, minFreeGb, tiers, shared, m
   const hc = localHc();
   const local = { name: LOCAL, usable: true, slots: 4, cpus: 8, agents: ['fake'], tags: ['macos', 'fake'] };
   const open = () => createEngine({
-    repo, hc, workspaces, discover: async () => machines ?? [local],
-    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets, minFreeGb, tiers, maxFileMb, local: localMode,
+    repo, hc, workspaces, discover: async () => machines ?? [local], ...(now ? { now } : {}),
+    config: { workRoot: join(root, 'work'), startupMs: 0, agents: { fake: [agent], other: [agent] }, prefer: ['fake', 'other'], budgets, minFreeGb, tiers, maxFileMb, local: localMode, ...(alert ? { alert } : {}),
       ...(shared ? { shared: { machine: LOCAL, root: join(root, 'shared') } } : {}) },
   });
   return { root, repo, hc, open };
@@ -534,6 +535,90 @@ test('an experiment that scores exactly the integration branch is refused as not
   assert.match(hc.started.at(-1).argv.at(-1), /Leave the candidate switched on by default/u);
   const same = await add('same', { kind: 'experiment', depends: ['base'], description: 'Create same.txt MODE_EXP_SAME MODE_SCORE_0.80' });
   assert.deepEqual([same.outcome, same.experiment, same.integrated], ['done', 'negative', false]);
+});
+
+test('a machine out of reach stops its workers\' clock, and one lost for good gives its task to another machine', async t => {
+  const machines = [
+    { name: 'm1', usable: true, slots: 1, cpus: 16, agents: ['fake'], tags: ['linux', 'fake'] },
+    { name: 'm2', usable: true, slots: 1, cpus: 8, agents: ['fake'], tags: ['linux', 'fake'] },
+  ];
+  let clock = Date.now();
+  const { open, hc, repo, root } = fixture(t, { machines, now: () => clock });
+  // Remote machines reach the repository through a shared origin.
+  execFileSync('git', ['init', '-q', '--bare', join(root, 'origin.git')]);
+  git(repo, 'remote', 'add', 'origin', join(root, 'origin.git'));
+  git(repo, 'push', '-q', 'origin', 'main');
+  const states = { m1: 'connected', m2: 'connected' };
+  hc.machines = async () => Object.entries(states).map(([name, state]) => ({ name, state }));
+  const killed = [];
+  hc.kill = async terminal => { killed.push(terminal); };
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_LONG' })] });
+  const first = (await engine.dispatch()).dispatched[0];
+  assert.equal(first.machine, 'm1');
+
+  // m1 drops out: its worker is not taken as finished, and the time it is away is not counted.
+  states.m1 = 'disconnected';
+  assert.deepEqual((await engine.collect({ waitSeconds: 1 })).settled, []);
+  const watching = new AbortController();
+  setTimeout(() => watching.abort(), 300);
+  assert.equal((await engine.watch({ signal: watching.signal })).reason, 'aborted', 'a worker out of reach is not news');
+  clock += 8 * 60_000;
+  const away = await engine.status();
+  assert.match(away.running[0].offline, /m1 out of reach for 8 minutes; this time is not counted/u);
+  assert.deepEqual([away.running[0].minutes, away.budgets.minutesUsed], [0, 0]);
+
+  // Past offlineMinutes the attempt is dropped without counting, and the task goes to m2 at once.
+  clock += 5 * 60_000;
+  const lost = await engine.collect({ waitSeconds: 1 });
+  assert.equal(lost.settled[0].outcome, 'lost');
+  assert.match(lost.settled[0].reason, /m1 could not be reached for 13 minutes.*not counted/u);
+  assert.deepEqual(lost.redispatched.map(row => [row.taskId, row.machine]), [['T1', 'm2']]);
+  assert.equal(lost.tasks[0].attemptsUsed, 1, 'only the new attempt counts');
+  assert.deepEqual(lost.abandoned.map(row => [row.machine, row.terminal]), [['m1', first.terminal]]);
+  assert.ok(!killed.includes(first.terminal), 'a worker on a machine out of reach cannot be stopped yet');
+
+  // m1 is back: the abandoned worker is stopped, so it never runs beside the retry.
+  states.m1 = 'connected';
+  const done = await engine.collect({ waitSeconds: 30 });
+  assert.ok(killed.includes(first.terminal));
+  assert.equal(done.abandoned, undefined);
+  assert.equal(done.tasks[0].status, 'done');
+  assert.equal(git(repo, 'show', `${INTEGRATION}:T1.txt`), 'done');
+  const journal = readFileSync(join(repo, '.pi-supervisor', 'journal.jsonl'), 'utf8');
+  for (const type of ['machine_offline', 'orphan_stopped']) assert.match(journal, new RegExp(`"type":"${type}"`, 'u'));
+});
+
+test('a task lost with its machine that no other machine can take alerts a person', async t => {
+  const machines = [{ name: 'm1', usable: true, slots: 1, cpus: 16, agents: ['fake'], tags: ['linux', 'fake'] }];
+  let clock = Date.now();
+  const { open, hc, repo, root } = fixture(t, { machines, now: () => clock,
+    alert: { command: 'printf "%s" "$PSV_ALERT" > "$PSV_REPO/../alert.txt"' } });
+  execFileSync('git', ['init', '-q', '--bare', join(root, 'origin.git')]);
+  git(repo, 'remote', 'add', 'origin', join(root, 'origin.git'));
+  git(repo, 'push', '-q', 'origin', 'main');
+  const states = { m1: 'connected' };
+  hc.machines = async () => Object.entries(states).map(([name, state]) => ({ name, state }));
+  const engine = await open();
+  await engine.writePlan({ goal: 'g', tasks: [taskOf('T1', { description: 'Create T1.txt MODE_LONG' })] });
+  await engine.dispatch();
+  states.m1 = 'disconnected';
+  await engine.collect({ waitSeconds: 1 });
+  clock += 11 * 60_000;
+  const lost = await engine.collect({ waitSeconds: 1 });
+  assert.deepEqual([lost.settled[0].outcome, lost.redispatched, lost.tasks[0].status], ['lost', undefined, 'pending']);
+  assert.match(readFileSync(join(root, 'alert.txt'), 'utf8'), /^project: T1 was lost with its machine and no other machine can take it now: .*m1: offline: hc reports it disconnected/u);
+  assert.match(readFileSync(join(repo, '.pi-supervisor', 'journal.jsonl'), 'utf8'), /"type":"alert","key":"unplaced-T1"/u);
+});
+
+test('what the engine settled by itself is spelled out for the Supervisor', () => {
+  const text = settledReport({ settled: [
+    { taskId: 'T1', attempt: 2, machine: 'leon', outcome: 'lost', reason: 'leon could not be reached for 10 minutes', taskStatus: 'pending' },
+    { taskId: 'E1', attempt: 1, machine: 'gx10', outcome: 'done', experiment: 'negative', integrated: false, score: 0.3 },
+  ], redispatched: [{ taskId: 'T1', machine: 'gx10', agent: 'claude', tier: 'medium' }] });
+  assert.equal(text, ['- T1 attempt 2 on leon: lost: leon could not be reached for 10 minutes [task now pending]',
+    '- E1 attempt 1 on gx10: done (experiment negative, code not merged), score 0.3', '- T1 placed again on gx10 (claude, medium)'].join('\n'));
+  assert.equal(settledReport({ settled: [] }), '');
 });
 
 test('an idle supervisor is sent back to work until the goal is complete, stopped, or stuck', () => {
