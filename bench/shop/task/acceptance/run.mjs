@@ -8,6 +8,7 @@
 // A file is a path under acceptance/ without .test.mjs (e.g. api/cart, or a folder such as e2e).
 import { spawn, spawnSync } from 'node:child_process';
 import { createWriteStream, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -105,16 +106,17 @@ function fail(message, logFile) {
   process.exit(1);
 }
 
-async function waitForHttp(url, child, seconds, what, logFile) {
+// Resolves when url answers 200; rejects with the reason otherwise.
+async function waitForHttp(url, child, seconds, what) {
   const end = Date.now() + seconds * 1000;
   while (Date.now() < end) {
-    if (child.exitCode !== null) fail(`${what}: ./serve.sh exited with ${child.exitCode} before ${url} answered`, logFile);
+    if (child.exitCode !== null) throw new Error(`${what}: ./serve.sh exited with ${child.exitCode} before ${url} answered`);
     try {
       if ((await fetch(url, { signal: AbortSignal.timeout(2000) })).ok) return;
     } catch {}
     await new Promise(resolve => setTimeout(resolve, 300));
   }
-  fail(`${what}: ${url} did not answer with 200 within ${seconds} s of ./serve.sh starting`, logFile);
+  throw new Error(`${what}: ${url} did not answer with 200 within ${seconds} s of ./serve.sh starting`);
 }
 
 if (existsSync(join(root, 'setup.sh'))) {
@@ -126,19 +128,55 @@ if (!existsSync(join(root, 'serve.sh'))) fail('there is no ./serve.sh at the rep
 
 const apiPort = await freePort();
 const webPort = await freePort();
+// The backend's DATA_DIR (PRD.md §7 when the PRD has it): empty at the start, kept across restarts within this run.
+const dataDir = join(work, 'data');
 const serveLog = join(work, 'serve.log');
-const serveOut = createWriteStream(serveLog);
-await new Promise(resolve => serveOut.on('open', resolve));
-const serve = spawn('sh', ['./serve.sh'], {
-  cwd: root, detached: true, stdio: ['ignore', serveOut, serveOut],
-  env: { ...process.env, API_PORT: String(apiPort), WEB_PORT: String(webPort) },
+let serve;
+async function startServe() {
+  const serveOut = createWriteStream(serveLog, { flags: 'a' });
+  await new Promise(resolve => serveOut.on('open', resolve));
+  serve = spawn('sh', ['./serve.sh'], {
+    cwd: root, detached: true, stdio: ['ignore', serveOut, serveOut],
+    env: { ...process.env, API_PORT: String(apiPort), WEB_PORT: String(webPort), DATA_DIR: dataDir },
+  });
+  children.push(serve);
+  await waitForHttp(`http://127.0.0.1:${apiPort}/api/health`, serve, 60, 'backend');
+  await waitForHttp(`http://127.0.0.1:${webPort}/`, serve, 60, 'frontend');
+}
+// Stops ./serve.sh with SIGTERM, as an operator would, and starts it again with the same ports and DATA_DIR.
+async function restartServe() {
+  const old = serve;
+  const exited = new Promise(resolve => (old.exitCode !== null || old.signalCode !== null) ? resolve() : old.on('exit', resolve));
+  try { process.kill(-old.pid, 'SIGTERM'); } catch { old.kill('SIGTERM'); }
+  const stopped = await Promise.race([exited.then(() => true), new Promise(resolve => setTimeout(resolve, 10000, false))]);
+  if (!stopped) throw new Error('./serve.sh did not exit within 10 s of SIGTERM');
+  // Its children may take a moment to release the ports.
+  for (let i = 0; i < 50 && (await fetch(`http://127.0.0.1:${apiPort}/api/health`).then(() => true, () => false)); i++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  children.splice(children.indexOf(old), 1);
+  await startServe();
+}
+log(`./serve.sh with API_PORT=${apiPort} WEB_PORT=${webPort} DATA_DIR=${dataDir} (log: ${serveLog})`);
+try {
+  await startServe();
+} catch (error) {
+  fail(error.message, serveLog);
+}
+// Tests that need a restart (R-13) POST to $SHOP_CONTROL/restart: 204 once ./serve.sh is back, 500 with the reason.
+const control = createHttpServer(async (req, res) => {
+  if (req.method !== 'POST' || req.url !== '/restart') { res.writeHead(404); res.end(); return; }
+  try {
+    await restartServe();
+    res.writeHead(204); res.end();
+  } catch (error) {
+    res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end(error.message);
+  }
 });
-children.push(serve);
-log(`./serve.sh with API_PORT=${apiPort} WEB_PORT=${webPort} (log: ${serveLog})`);
-await waitForHttp(`http://127.0.0.1:${apiPort}/api/health`, serve, 60, 'backend', serveLog);
-await waitForHttp(`http://127.0.0.1:${webPort}/`, serve, 60, 'frontend', serveLog);
+const controlPort = await freePort();
+await new Promise(resolve => control.listen(controlPort, '127.0.0.1', resolve));
 
-const env = { ...process.env, SHOP_API: `http://127.0.0.1:${apiPort}`, SHOP_WEB: `http://127.0.0.1:${webPort}` };
+const env = { ...process.env, SHOP_API: `http://127.0.0.1:${apiPort}`, SHOP_WEB: `http://127.0.0.1:${webPort}`, SHOP_CONTROL: `http://127.0.0.1:${controlPort}` };
 if (files.some(file => file.startsWith('e2e/'))) {
   let binary;
   try {
@@ -160,6 +198,7 @@ const testArgs = ['--test', '--test-concurrency=1', '--test-timeout=60000',
   ...files.map(file => join(here, file))];
 const tests = spawn(process.execPath, testArgs, { cwd: root, stdio: ['ignore', 'inherit', 'inherit'], env });
 const testExit = await new Promise(resolve => tests.on('exit', code => resolve(code ?? 1)));
+control.close();
 stopAll();
 
 // ---- summary

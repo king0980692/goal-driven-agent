@@ -1,13 +1,17 @@
-// Reference backend for bench/shop: the smallest implementation of openapi.json, in memory, no dependencies. It exists
-// only to show that the acceptance tests can all pass; it is never given to the Supervisor.
+// Reference backend for bench/shop: the smallest implementation of openapi.json, no dependencies. It exists only to show
+// that the acceptance tests can all pass; it is never given to the Supervisor. State lives in memory and is written to
+// $DATA_DIR/db.json (default ./var) after every request that may change it, and read back at startup (R-13).
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
 const root = process.argv[2] ?? process.cwd();
 const port = Number(process.env.API_PORT ?? 8000);
 const seed = name => JSON.parse(readFileSync(join(root, 'data', name), 'utf8'));
+const dataDir = process.env.DATA_DIR || join(root, 'var');
+const dbFile = join(dataDir, 'db.json');
+const MAPS = ['products', 'users', 'sessions', 'carts', 'orders'];
 
 let db;
 function reset() {
@@ -26,7 +30,19 @@ function reset() {
     nextOrderId: 1,
   };
 }
-reset();
+function save() {
+  mkdirSync(dataDir, { recursive: true });
+  const plain = { ...db };
+  for (const name of MAPS) plain[name] = [...db[name]];
+  writeFileSync(`${dbFile}.tmp`, JSON.stringify(plain));
+  renameSync(`${dbFile}.tmp`, dbFile);
+}
+function load() {
+  const plain = JSON.parse(readFileSync(dbFile, 'utf8'));
+  for (const name of MAPS) plain[name] = new Map(plain[name]);
+  db = plain;
+}
+if (existsSync(dbFile)) load(); else { reset(); save(); }
 
 class HttpError extends Error {
   constructor(status, code, message) {
@@ -253,6 +269,7 @@ createServer((req, res) => {
   req.on('data', chunk => { raw += chunk; });
   req.on('end', () => {
     const send = (status, body) => {
+      if (req.method !== 'GET') save();
       if (body === undefined) { res.writeHead(status); res.end(); return; }
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(body));
