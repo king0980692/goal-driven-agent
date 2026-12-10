@@ -23,7 +23,7 @@ export function supervisorTools(engine) {
         'Finished and running tasks cannot be changed. Naming a failed task again gives it fresh attempts.',
       parameters: schema({
         goal: { ...text, description: 'The goal in the user\'s words. Required for the first plan.' },
-        spec: { ...text, description: 'Your expansion of the goal into a complete specification: the user\'s explicit requirements, then every behaviour the goal leaves open with the choice you made and why. Every worker receives it. Required for the first plan; omit it later to keep it.' },
+        spec: { ...text, description: 'Your design of the work: what success means and how it is checked; the user\'s explicit requirements, your assumptions where the goal is silent (each with its reason) and what is still open; what workers share (interfaces, data model, rules); and the first end-to-end result and how it is verified. Every worker receives it. Required for the first plan; omit it later to keep it, and give it again whenever the design changes.' },
         objective: { ...schema({
           command: { ...text, description: 'One shell command, run by the engine in a clean checkout of the merged result on the task\'s machine, that prints the score as a number on its last line. It must be quick (well under 9 minutes), read only committed code and data, and measure on data held out from training.' },
           metric: { ...text, description: 'Name of the number, e.g. validation_accuracy or log_loss' },
