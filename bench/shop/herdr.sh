@@ -69,11 +69,15 @@ for id in "$@"; do
   root=$(herdr 'r["root_pane"]["pane_id"]' workspace create --label "$label" --no-focus)
   plan=$(herdr 'r["pane"]["pane_id"]' pane split "$root" --direction right --ratio 0.42)
   run_in "$root" "$name-supervisor" "hc attach $name"
-  # The Rust viewer (click a task to open its tree); built here on first use, the shell one if that fails.
-  viewer="$here/../plan-view/target/release/plan-view"
-  # It is rebuilt when its source is newer, so a pulled change shows up on the next run.
-  { [ -x "$viewer" ] && [ -z "$(find "$here/../plan-view/src" -newer "$viewer" -name '*.rs')" ]; } ||
-    (cd "$here/../plan-view" && cargo build --release -q) >/dev/null 2>&1
+  # The Rust viewer (click a task to open its tree) is its own project, ~/plan-view unless PLAN_VIEW_HOME names another
+  # folder. It is built there on first use, and rebuilt when its source is newer, so a pulled change shows up on the next
+  # run. Without that folder, a plan-view on PATH is used; failing both, the shell one.
+  viewer_home=${PLAN_VIEW_HOME:-$HOME/plan-view}
+  viewer="$viewer_home/target/release/plan-view"
+  if [ -d "$viewer_home/src" ]; then
+    { [ -x "$viewer" ] && [ -z "$(find "$viewer_home/src" -newer "$viewer" -name '*.rs')" ]; } ||
+      (cd "$viewer_home" && cargo build --release -q) >/dev/null 2>&1
+  else viewer=$(command -v plan-view || true); fi
   # The Rust viewer can edit plan.md and then tell the Supervisor, and ask it side questions (btw).
   if [ -x "$viewer" ]; then view="$(shq "$viewer") $(shq "$home/runs/$id/plan.md") --supervisor $(shq "$name")"
   else view="$(shq "$here/../plan-view.sh") $(shq "$home/runs/$id/plan.md")"; fi
